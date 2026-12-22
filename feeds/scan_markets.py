@@ -162,14 +162,23 @@ def scan(get, a, clock=time.time, sleep=time.sleep, log=lambda s: None):
     start = clock()
     end = start + a.minutes * 60
     next_trades = start
-    while clock() < end + max(HORIZONS) + 5:
-        t0 = clock()
+    book_at = -math.inf
+
+    def books():
+        nonlocal book_at
+        book_at = clock()
         for s, b in parse_books(get("ticker/bookTicker"), mids).items():
             mids[s].append((clock() + offset, b[0]))
             quotes[s].append(b[1:])
+
+    while clock() < end + max(HORIZONS) + 5:
+        t0 = clock()
+        books()
         if t0 >= next_trades and t0 < end + 30:
             next_trades = t0 + 30
             for s in pick:
+                if clock() - book_at >= 2:
+                    books()  # fetching trades takes a while on a slow link: keep the prices coming
                 for page in range(4):
                     q = "aggTrades?symbol=%s&limit=1000" % s
                     rows, newest = parse_agg(get(q + ("&fromId=%d" % (last[s] + 1) if s in last else "")))
