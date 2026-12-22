@@ -102,6 +102,28 @@ class Scan(unittest.TestCase):
         self.assertGreater(len(ids), 50)
         self.assertEqual(ids, list(range(ids[0], ids[0] + len(ids))))
 
+    def test_client_encodes_symbols_and_stops_when_limited(self):
+        import io, urllib.error, urllib.request
+        seen = []
+        class Resp(io.BytesIO):
+            headers = {"X-MBX-USED-WEIGHT-1M": "2000"}
+        def ok(req, **k):
+            seen.append(req.full_url)
+            return Resp(b"[]")
+        def limited(req, **k):
+            raise urllib.error.HTTPError(req.full_url, 429, "slow down", {"Retry-After": "7"}, None)
+        orig, naps = urllib.request.urlopen, []
+        try:
+            urllib.request.urlopen = ok
+            self.assertEqual(sm.client(sleep=naps.append)("aggTrades?symbol=\u9f99\u867eUSDT&limit=5"), [])
+            self.assertTrue(seen[0].endswith("aggTrades?symbol=%E9%BE%99%E8%99%BEUSDT&limit=5"))
+            self.assertEqual(naps, [15])  # close to the limit: wait
+            urllib.request.urlopen = limited
+            with self.assertRaises(sm.RateLimited):
+                sm.client()("time")
+        finally:
+            urllib.request.urlopen = orig
+
     def test_verdict_needs_evidence(self):
         self.assertEqual(sm.verdict(5, 1, 50, 20), "too few trades")
         self.assertEqual(sm.verdict(5, 1, 500, 20), "record it")

@@ -32,6 +32,7 @@ import statistics
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import json
 
@@ -49,7 +50,8 @@ class RateLimited(Exception):
 def client(base=BASE, sleep=time.sleep):
     """GET returning parsed JSON; slows down on the venue's own usage counter."""
     def get(path):
-        req = urllib.request.Request(base + "/" + path, headers={"User-Agent": common.USER_AGENT})
+        req = urllib.request.Request(base + "/" + urllib.parse.quote(path, safe="/?&="),  # some symbols are not ASCII
+                                     headers={"User-Agent": common.USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=10, context=common.ssl_context()) as r:
                 used = int(r.headers.get("X-MBX-USED-WEIGHT-1M") or 0)
