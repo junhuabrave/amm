@@ -6,6 +6,8 @@
 #include <vector>
 
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <sstream>
 
 #include "amm/live/calibrate.hpp"
@@ -728,14 +730,19 @@ static std::string flicker_stream(int bursts) {
 
 TEST(runner_respects_position_limit_when_quotes_flicker) {
   const LiveConfig cfg = load_config(std::string(AMM_SOURCE_DIR) + "/config/binance_perp.ini");
+  // Harshest setting first: quotes may take liquidity on arrival and are
+  // replaced without waiting for cancel acks (how the breach was found);
+  // then the shipped defaults (post-only, wait for acks).
+  for (int harsh : {1, 0})
   for (double life : {0.0, 0.25}) {
     LiveConfig c = cfg;
     c.engine.min_quote_life_s = life;
     c.engine.hedge_band = 1e12;  // no hedger: the quotes alone must respect the limit
+    if (harsh) { c.paper_post_only = false; c.engine.wait_cancel_ack = false; }
     std::istringstream in(flicker_stream(40));
     Runner r(c, RunnerOptions{});
     r.run(in);
-    CHECK(r.warm() && r.fills() > 10);
+    CHECK(r.warm() && (!harsh || r.fills() > 10));
     for (size_t i = 0; i < r.engine().instruments(); ++i)
       CHECK(r.peak_position(i) <= r.engine().instrument(i).max_pos + 1e-9);
   }
@@ -1109,6 +1116,373 @@ TEST(kill_file_stops_trading) {
   ev(t() + ",B,BINANCE-PERP:ETHUSDT,1800,10,1800.01,10");
   CHECK(r.gate().killed() && r.gate().kill_reason().find("kill file") == 0);
   std::remove(kf.c_str());
+}
+
+TEST(fees_are_charged_and_widen_quotes) {
+  std::ifstream cf(std::string(AMM_SOURCE_DIR) + "/config/binance_perp.ini");
+  const std::string base((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+  auto cfg_with = [&](const std::string& maker, bool in_quotes) {
+    std::string t = set_ini_value(base, "instrument:*", "maker_fee", maker);
+    t = set_ini_value(t, "instrument:*", "taker_fee", "0.0005");
+    t = set_ini_value(t, "engine", "fees_in_quotes", in_quotes ? "true" : "false");
+    std::istringstream is(t);
+    return parse_config(is);
+  };
+  const std::string BTC = "BINANCE-PERP:BTCUSDT", ETH = "BINANCE-PERP:ETHUSDT";
+  auto session = [&](const LiveConfig& cfg, std::ostringstream& orders) {
+    RunnerOptions opt;
+    opt.orders = &orders;
+    auto r = std::make_unique<Runner>(cfg, opt);
+    MdEvent e;
+    for (const std::string& l : {std::string("1,G,ready"), "2,B," + BTC + ",65000,1,65000.1,1", "3,B," + ETH + ",1800,10,1800.01,10"}) {
+      CHECK(parse_event(l, e));
+      r->on_event(e);
+    }
+    return r;
+  };
+  std::ostringstream o1, o2;
+  auto r = session(cfg_with("0.0002", true), o1);
+  auto bare = session(cfg_with("0.0002", false), o2);
+  // a maker fill and a taker fill of 0.002 BTC at 65000: 130 notional each
+  OrderId bid = 0, ask = 0;
+  for (const auto& [oid, o] : r->gateway().orders())
+    if (o.inst == 0) (o.side == Side::Buy ? bid : ask) = oid;
+  CHECK(bid && ask);
+  MdEvent e;
+  CHECK(parse_event("4,F," + std::to_string(bid) + ",65000,0.002,M", e)); r->on_event(e);
+  CHECK(parse_event("5,F," + std::to_string(ask) + ",65000,0.002,T", e)); r->on_event(e);
+  NEAR(r->fees(), 130 * 0.0002 + 130 * 0.0005, 1e-9);
+  NEAR(r->inst_pnl(0), -r->fees(), 1e-6);  // bought and sold at 65000: flat, down the fees
+  // with the fee in the quotes, both sides sit further from the market
+  const Quote q_bare = bare->engine().make_quote(0), q_fee = r->engine().make_quote(0);
+  CHECK(q_fee.half > q_bare.half + 0.5 * 0.0002 * 64000);
+}
+
+TEST(reference_markets_are_watched_not_quoted_and_leaders_move_fair_value) {
+  // Factors L (leader) and F (follower); a quoted market on each, a reference
+  // market on L that is never quoted, and F set to follow L.
+  EngineConfig c;
+  c.hedge_band = 1e12; c.risk_limit = 1e12;
+  RecVenue v;
+  Engine e(c, &v);
+  const FactorId L = e.factors().add("L", 100.0, 0.01), F = e.factors().add("F", 50.0, 0.01);
+  auto inst = [&](FactorId f, bool quote, bool follow) {
+    Instrument in;
+    in.symbol = quote ? "q" : "ref";
+    in.cls = AssetClass::CryptoPerp; in.tick = 0.01; in.lot = 0.01; in.quote_size = 1; in.max_pos = 10;
+    in.A0 = 1; in.k0 = 10; in.quote = quote;
+    in.ref_for_factor = f;
+    in.pricer = e.add_pricer(std::make_unique<LinearPricer>(f));
+    if (follow) { in.lead_factor = L; in.lead_beta = 1.0; in.lead_tau_s = 1.0; in.lead_gain = 1.0; }
+    return e.add_instrument(in);
+  };
+  const InstrumentId lq = inst(L, true, false), lref = inst(L, false, false), fq = inst(F, true, true);
+  TimeNs ts = ns(1.0);
+  e.start(ts);
+  auto bk = [&](InstrumentId i, double mid) { e.on_book(i, TopOfBook{mid - 0.01, mid + 0.01, 5, 5, ts += ns(0.01)}); };
+  for (int k = 0; k < 300; ++k) { bk(lq, 100.0); bk(lref, 100.0); bk(fq, 50.0); }
+  for (const auto& o : v.orders) CHECK(o.inst != lref);  // never quoted
+  CHECK(!e.make_quote(lref).bid_on && !e.make_quote(lref).ask_on);
+  const double f0 = e.fair(fq);
+  NEAR(f0, 50.0, 0.01);
+  // the reference market jumps 1%: the leader factor moves, the follower's
+  // book has not, so its fair value moves up by about gain * 1%
+  bk(lref, 101.0);
+  CHECK(e.fair(fq) > f0 + 0.3);
+  // the follower's own book catches up: the extra term fades
+  for (int k = 0; k < 400; ++k) { bk(lref, 101.0); bk(lq, 101.0); bk(fq, 50.5); }
+  NEAR(e.fair(fq), 50.5, 0.02);
+}
+
+TEST(momentum_lead_from_another_market_shifts_fair_value_and_fades) {
+  // F's perp follows a reference market's recent move (momentum), not its level.
+  EngineConfig c;
+  c.hedge_band = 1e12; c.risk_limit = 1e12;
+  RecVenue v;
+  Engine e(c, &v);
+  const FactorId L = e.factors().add("L", 100.0, 0.01), F = e.factors().add("F", 100.0, 0.01);
+  auto inst = [&](FactorId f, bool quote, InstrumentId leader) {
+    Instrument in;
+    in.symbol = quote ? "q" : "ref";
+    in.cls = AssetClass::CryptoPerp; in.tick = 0.01; in.lot = 0.01; in.quote_size = 1; in.max_pos = 10;
+    in.A0 = 1; in.k0 = 10; in.quote = quote;
+    in.ref_for_factor = f;
+    in.pricer = e.add_pricer(std::make_unique<LinearPricer>(f));
+    if (leader != kNoInstrument) {
+      in.lead_inst = leader; in.lead_momentum = true; in.lead_tau_s = 0.1; in.lead_gain = 0.5;
+    }
+    return e.add_instrument(in);
+  };
+  const InstrumentId ref = inst(L, false, kNoInstrument), q = inst(F, true, ref);
+  TimeNs ts = ns(1.0);
+  e.start(ts);
+  auto bk = [&](InstrumentId i, double mid) { e.on_book(i, TopOfBook{mid - 0.01, mid + 0.01, 5, 5, ts += ns(0.01)}); };
+  for (int k = 0; k < 300; ++k) { bk(ref, 100.0); bk(q, 100.0); }
+  const double f0 = e.fair(q);
+  NEAR(f0, 100.0, 0.01);
+  // after a long quiet spell the leader jumps 1%: fair moves by about gain * 1% at once
+  ts += ns(5.0);
+  bk(ref, 101.0);
+  NEAR(e.fair(q) - f0, 0.5, 0.05);
+  // the leader stays put: its move is no longer recent, the term fades,
+  // although this market never followed (unlike the gap shape)
+  for (int k = 0; k < 100; ++k) { bk(ref, 101.0); bk(q, 100.0); }
+  NEAR(e.fair(q), 100.0, 0.01);
+}
+
+TEST(config_lead_names_an_instrument_or_a_factor) {
+  const std::string text =
+      "[factor A]\nlevel = 100\nvol = 0.01\n"
+      "[instrument SPOT]\nclass = crypto_spot\ntick = 0.01\nlot = 0.01\nquote = false\nA0 = 1\nk0 = 10\n"
+      "ref_for = A\npricer = linear A\n"
+      "[instrument PERP]\nclass = crypto_perp\ntick = 0.01\nlot = 0.01\nquote_size = 1\nmax_pos = 5\n"
+      "A0 = 1\nk0 = 10\nref_for = A\npricer = linear A\nlead = SPOT\nlead_mode = momentum\n"
+      "lead_tau_ms = 100\nlead_gain = 0.5\n";
+  std::istringstream in(text);
+  const auto cfg = amm::live::parse_config(in, "t");
+  CHECK(cfg.instruments[1].in.lead_momentum);
+  RecVenue v;
+  Engine e(cfg.engine, &v);
+  amm::live::build_engine(cfg, e);
+  CHECK(e.instrument(1).lead_inst == 0);
+  CHECK(e.instrument(1).lead_factor == kNoFactor);
+  bool threw = false;
+  try {
+    std::istringstream bad(text + "lead_mode = sideways\n");
+    amm::live::parse_config(bad, "t");
+  } catch (const std::exception&) { threw = true; }
+  CHECK(threw);
+}
+
+// ---- strategies -------------------------------------------------------------
+
+static Universe one_stock(double max_pos = 1000) {
+  Universe u;
+  u.factors = {{"F", 100.0, 0.02, 0.0, 0.0}};
+  InstDef d;
+  d.in.symbol = "X"; d.in.tick = 0.01; d.in.lot = 1; d.in.quote_size = 100; d.in.max_pos = max_pos;
+  d.in.A0 = 1; d.in.k0 = 50; d.in.ref_for_factor = 0;
+  d.make_pricer = [] { return std::make_unique<LinearPricer>(0); };
+  u.insts.push_back(d);
+  return u;
+}
+
+TEST(strategy_spec_parsing) {
+  std::string err;
+  CHECK(make_strategy("glft", err) != nullptr);
+  CHECK(make_strategy("  touch improve=2   lean=0 + imbalance weight=-0.5 + guard ", err) != nullptr);
+  const char* bad[] = {"", "nope", "glft +", "imbalance", "glft + touch", "glft gamma", "glft gamma=x",
+                       "glft gamma=nan", "glft gamma=-1", "glft gamma=1e9", "glft gama=1", "glft gamma="};
+  for (const char* b : bad) {
+    err.clear();
+    CHECK(make_strategy(b, err) == nullptr);
+    CHECK(!err.empty());
+  }
+}
+
+TEST(strategy_every_builtin_quotes_and_respects_limits) {
+  // Every strategy, alone or as an overlay at extreme settings, over a market
+  // with jumps: position limits hold and it trades.
+  std::vector<std::string> specs;
+  for (const auto& d : strategies().all()) {
+    for (int v = 0; v < 3; ++v) {
+      std::string s = d->overlay ? "glft + " + d->name : d->name;
+      for (const auto& p : d->params) {
+        std::ostringstream o;
+        o << ' ' << p.name << '=' << (v == 0 ? p.def : v == 1 ? p.lo : p.hi);
+        s += o.str();
+      }
+      specs.push_back(s);
+    }
+  }
+  const Universe u = default_universe();
+  for (const auto& spec : specs) {
+    SimConfig sc; sc.duration_s = 40; sc.seed = 5;
+    Sim sim(u, sc);
+    Engine e(EngineConfig{}, &sim);
+    build_engine(u, e);
+    const std::string err = e.set_strategy_all(spec);
+    CHECK(err.empty());
+    sim.attach(&e);
+    bool within = true;
+    sim.on_mm_fill = [&](TimeNs, InstrumentId i, Side, double, double, bool) {
+      within = within && std::fabs(sim.mm_pos(i)) <= u.insts[i].in.max_pos + 1e-6;
+    };
+    const SimResult r = sim.run();
+    CHECK(within);
+    CHECK(std::isfinite(r.pnl));
+    if (spec.find("=") == std::string::npos) CHECK(r.fills > 0);
+  }
+}
+
+TEST(strategy_cannot_break_engine_limits) {
+  struct Hostile final : Strategy {
+    int mode;
+    explicit Hostile(int m) : mode(m) {}
+    void quote(const QuoteCtx& c, Intent& q) const override {
+      switch (mode) {
+        case 0: q.bid = c.top.ask + 5; q.ask = c.top.bid - 5; q.bid_size = q.ask_size = 1e6; break;
+        case 1: q.bid = kNaN; q.ask = c.fair + 0.05; break;
+        case 2: q.bid = q.ask = c.fair; q.bid_size = kNaN; q.ask_size = -1; break;
+        case 3: q.bid = -1e300; q.ask = 1e300; break;
+        default: break;  // says nothing at all
+      }
+    }
+  };
+  for (int m = 0; m < 5; ++m) {
+    const Universe u = one_stock();
+    RecVenue v;
+    Engine e(EngineConfig{}, &v);
+    build_engine(u, e);
+    e.set_strategy(0, std::make_unique<Hostile>(m), "hostile");
+    e.start(0);
+    // RecVenue never confirms a cancel, so judge which sides are on at the first book
+    e.on_book(0, book(100, 0.03, 0.01, ns(0.05)));
+    const Quote q1 = e.make_quote(0);
+    if (m == 1) CHECK(!q1.bid_on && q1.ask_on);
+    if (m == 2 || m == 4) CHECK(!q1.bid_on && !q1.ask_on);
+    for (int i = 1; i <= 50; ++i) e.on_book(0, book(100 + 0.01 * (i % 5), 0.03, 0.01, ns(i * 0.1)));
+    const TopOfBook t = e.top(0);
+    for (const auto& o : v.orders) {
+      CHECK(o.qty <= 1000 + 1e-9);
+      CHECK(std::isfinite(o.px) && o.px > 0);
+    }
+    const Quote q = e.make_quote(0);
+    if (q.bid_on) CHECK(q.bid < t.ask);
+    if (q.ask_on) CHECK(q.ask > t.bid);
+  }
+}
+
+TEST(strategy_shapes) {
+  const Universe u = one_stock();
+  auto quote = [&](const std::string& spec, double pos, double bid_sz) {
+    RecVenue v;
+    Engine e(EngineConfig{}, &v);
+    build_engine(u, e);
+    CHECK(e.set_strategy(0, spec).empty());
+    e.start(0);
+    if (pos != 0) e.seed_position(0, pos, 100);
+    TopOfBook b = book(100, 0.05, 0.01, ns(0.1), 100);
+    b.bid_sz = bid_sz;
+    e.on_book(0, b);
+    return e.make_quote(0);
+  };
+  const Quote j = quote("touch improve=0 edge=0 lean=0", 0, 100);
+  NEAR(j.bid, 99.95, 1e-9); NEAR(j.ask, 100.05, 1e-9);
+  const Quote p = quote("touch improve=1 edge=0 lean=0", 0, 100);
+  NEAR(p.bid, 99.96, 1e-9); NEAR(p.ask, 100.04, 1e-9);
+  for (const char* s : {"glft", "avellaneda_stoikov", "fixed_spread", "vol_spread"}) {
+    const Quote flat = quote(s, 0, 100), lng = quote(s, 500, 100), sht = quote(s, -500, 100);
+    CHECK(lng.bid < flat.bid && lng.skew > 0);   // long: buy less eagerly, sell more
+    CHECK(sht.ask > flat.ask && sht.skew < 0);
+  }
+  const Quote even = quote("fixed_spread lean=0 + imbalance weight=1", 0, 100);
+  const Quote heavy = quote("fixed_spread lean=0 + imbalance weight=1", 0, 900);
+  CHECK(heavy.bid > even.bid && heavy.ask > even.ask);
+  const Quote sz = quote("fixed_spread + size_skew max_clips=10", 500, 100);
+  NEAR(sz.bid_sz, 50, 1e-9); NEAR(sz.ask_sz, 100, 1e-9);
+  // Avellaneda-Stoikov against the formula: gamma*sigma^2*tau per unit held
+  const double g = 0.05, k = 50, D = 100, risk = g * 0.02 * 0.02 * 30;
+  NEAR(quote("avellaneda_stoikov tau=30", 0, 100).half, std::log1p(g * D / k) / (g * D) + 0.5 * risk * D, 2e-3);
+}
+
+TEST(strategy_guard_pulls_then_returns) {
+  const Universe u = one_stock();
+  RecVenue v;
+  Engine e(EngineConfig{}, &v);
+  build_engine(u, e);
+  CHECK(e.set_strategy(0, "fixed_spread + guard sigmas=5 window=1 pause=2").empty());
+  e.start(0);
+  for (int i = 1; i <= 20; ++i) e.on_book(0, book(100, 0.03, 0.01, ns(i * 0.1)));
+  CHECK(e.resting(0, Side::Buy).qty > 0);
+  e.on_book(0, book(101, 0.03, 0.01, ns(2.1)));
+  CHECK(e.resting(0, Side::Buy).qty == 0 && e.resting(0, Side::Sell).qty == 0);
+  e.on_timer(ns(3.0));
+  CHECK(e.resting(0, Side::Buy).qty == 0);
+  e.on_timer(ns(4.3));
+  CHECK(e.resting(0, Side::Buy).qty > 0);
+}
+
+TEST(strategy_switch_is_journaled_and_replays) {
+  const std::string text =
+      "[engine]\nstrategy = fixed_spread frac=0.5\n[factor F]\nlevel = 100\nvol = 0.02\n"
+      "[instrument X]\nfeed = V:X\ntick = 0.01\nlot = 1\nquote_size = 100\nmax_pos = 1000\nk0 = 50\npricer = linear F\nref_for = F\n"
+      "[instrument Y]\nfeed = V:Y\nstrategy = glft + guard\ntick = 0.01\nlot = 1\nquote_size = 100\nmax_pos = 1000\nk0 = 50\npricer = linear F\n";
+  std::istringstream in(text);
+  const LiveConfig cfg = parse_config(in, "t");
+  std::ostringstream rec, ui, ui2;
+  RunnerOptions o;
+  o.record = &rec; o.ui = &ui;
+  Runner r(cfg, o);
+  CHECK(r.engine().strategy_spec(0) == "fixed_spread frac=0.5");
+  CHECK(r.engine().strategy_spec(1) == "glft + guard");
+  std::mt19937 g(3);
+  double m = 100;
+  MdEvent ev;
+  auto feed = [&](const std::string& l) { CHECK(parse_event(l, ev)); r.on_event(ev); };
+  auto line = [](TimeNs t, char ty, const char* s, const std::string& rest) {
+    return std::to_string(t) + "," + ty + "," + s + "," + rest;
+  };
+  for (int i = 1; i <= 400; ++i) {
+    const TimeNs t = ns(1000 + i * 0.1);
+    m += std::normal_distribution<double>(0, 0.006)(g);
+    const TopOfBook b = book(m, 0.03, 0.01, t);
+    std::ostringstream q; q << b.bid << ",100," << b.ask << ",100";
+    feed(line(t, 'B', "V:X", q.str())); feed(line(t, 'B', "V:Y", q.str()));
+    std::ostringstream tr; tr << (i % 2 ? b.ask + 0.02 : b.bid - 0.02) << ",50," << (i % 2 ? 'B' : 'S');
+    feed(line(t, 'T', "V:X", tr.str()));
+    if (i == 150) feed("0,S,*,touch improve=1 + flow weight=0.4");
+    if (i == 200) feed("0,S,X,vol_spread mult=0.5");
+    if (i == 250) feed("0,S,X,no_such_thing");
+    if (i == 251) feed("0,S,Z,glft");
+  }
+  CHECK(r.fills() > 0);
+  CHECK(r.engine().strategy_spec(0) == "vol_spread mult=0.5");  // the bad requests changed nothing
+  CHECK(r.engine().strategy_spec(1) == "touch improve=1 + flow weight=0.4");
+  RunnerOptions o2;
+  o2.ui = &ui2;
+  Runner again(cfg, o2);
+  std::istringstream journal(rec.str());
+  again.run(journal);
+  CHECK(again.fills() == r.fills());
+  CHECK(ui.str() == ui2.str());  // every snapshot, to the last digit
+  bool threw = false;
+  try { std::istringstream b("[engine]\nstrategy = glft + oops\n"); parse_config(b, "t"); }
+  catch (const std::exception&) { threw = true; }
+  CHECK(threw);
+}
+
+TEST(strategy_custom_registration) {
+  struct Mine final : Strategy {
+    double w;
+    explicit Mine(double x) : w(x) {}
+    void quote(const QuoteCtx& c, Intent& q) const override { q.around(c.fair, w, 0); }
+  };
+  StrategyDef d{"test_mine", false, "x", {{"w", 0.1, 0, 1, "half-spread"}},
+                [](const Params& p) { return std::make_unique<Mine>(p["w"]); }};
+  CHECK(strategies().add(d));
+  CHECK(!strategies().add(d));  // name taken
+  std::string err;
+  CHECK(make_strategy("test_mine w=0.2 + widen by=2", err) != nullptr);
+  std::ostringstream os;
+  write_catalog(os);
+  CHECK(os.str().find("test_mine") != std::string::npos);
+}
+
+TEST(sim_stepping_matches_run) {
+  const Universe u = default_universe();
+  auto once = [&](bool stepped) {
+    SimConfig sc; sc.duration_s = 30; sc.seed = 9;
+    Sim sim(u, sc);
+    Engine e(EngineConfig{}, &sim);
+    build_engine(u, e);
+    sim.attach(&e);
+    if (!stepped) return sim.run().pnl;
+    sim.begin();
+    for (int i = 1; i <= 300; ++i) sim.advance(ns(i * 0.1));
+    return sim.finish().pnl;
+  };
+  CHECK(once(false) == once(true));
 }
 
 int main(int argc, char** argv) {

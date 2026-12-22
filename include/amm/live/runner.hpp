@@ -28,6 +28,7 @@
 #include "amm/live/gateway.hpp"
 #include "amm/live/paper.hpp"
 #include "amm/live/risk_gate.hpp"
+#include "amm/snapshot.hpp"
 
 namespace amm::live {
 
@@ -40,6 +41,8 @@ struct RunnerOptions {
   // gateway mode
   std::ostream* orders = nullptr;  // order lines to the gateway; null = paper
   std::string kill_file;           // halt as soon as this file exists
+  std::ostream* ui = nullptr;      // market, quote, position and fill snapshots (JSON lines) for the app
+  double ui_every_s = 0.25;
   std::ostream* state = nullptr;   // state snapshots (JSON lines) for the reconciler
   double state_every_s = 1.0;
   double position_tolerance = 1e-9;  // venue vs own position, units
@@ -58,12 +61,15 @@ class Runner {
     build_engine(cfg, eng_);
     const size_t n = eng_.instruments();
     paper_.resize(n);
+    paper_.set_post_only(cfg.paper_post_only);
     std::vector<double> maxq(n), mult(n);
     std::vector<std::string> feeds(n);
     for (size_t i = 0; i < n; ++i) {
       maxq[i] = cfg.instruments[i].max_order_qty > 0 ? cfg.instruments[i].max_order_qty : cfg.instruments[i].in.max_pos;
       mult[i] = cfg.instruments[i].in.mult;
       feeds[i] = cfg.instruments[i].feed;
+      maker_fee_.push_back(cfg.instruments[i].maker_fee);
+      taker_fee_.push_back(cfg.instruments[i].taker_fee);
     }
     gate_.resize(n, maxq, mult);
     gw_.attach(opt.orders, feeds);
@@ -93,6 +99,7 @@ class Runner {
 
   void on_event(const MdEvent& ev) {
     if (opt_.record) *opt_.record << format_event(ev) << '\n';
+    if (ev.type == 'S') { change_strategy(ev.sym, ev.text); return; }
     const bool report = ev.type == 'A' || ev.type == 'F' || ev.type == 'D' || ev.type == 'G';
     InstrumentId id = kNoInstrument;
     if (!report) {
@@ -128,6 +135,7 @@ class Runner {
       }
       case 'T':
         if (warm_ && !gateway_mode()) paper_.on_trade(id, ev.a, ev.b, ev.c);
+        if (warm_) eng_.on_trade(id, ev.a, ev.b, ev.c > 0 ? Side::Buy : Side::Sell, now_);
         break;
       case 'C':
         if (warm_) eng_.on_composite(id, ev.a, now_);
@@ -136,7 +144,7 @@ class Runner {
       case 'A': gw_.on_ack(parse_id(ev.sym)); break;
       case 'F': {
         Fill f;
-        if (gw_.on_fill(parse_id(ev.sym), ev.a, ev.b, now_, f)) on_fill(f);
+        if (gw_.on_fill(parse_id(ev.sym), ev.a, ev.b, now_, f, ev.c > 0)) on_fill(f);
         break;
       }
       case 'D': {
@@ -172,6 +180,10 @@ class Runner {
         if (std::filesystem::exists(opt_.kill_file, ec)) trip("kill file " + opt_.kill_file);
       }
     }
+    if (opt_.ui && now_ >= next_ui_) {
+      write_ui(*opt_.ui);
+      next_ui_ = now_ + ns(opt_.ui_every_s);
+    }
     if (opt_.state && now_ >= next_state_) {
       write_state(*opt_.state);
       next_state_ = now_ + ns(opt_.state_every_s);
@@ -180,6 +192,25 @@ class Runner {
       status(*opt_.log);
       next_status_ = now_ + ns(opt_.status_every_s);
     }
+  }
+
+  // From an 'S' event. A bad request is reported and changes nothing: it must
+  // never stop a session. `sym` is an instrument, its feed symbol, or "*".
+  std::string change_strategy(const std::string& sym, const std::string& spec) {
+    std::string err = "unknown instrument '" + sym + "'";
+    if (sym == "*") err = eng_.set_strategy_all(spec);
+    else
+      for (size_t i = 0; i < eng_.instruments(); ++i) {
+        const InstrumentId id = static_cast<InstrumentId>(i);
+        const auto f = by_feed_.find(sym);
+        if (eng_.instrument(id).symbol == sym || (f != by_feed_.end() && f->second == id)) {
+          err = eng_.set_strategy(id, spec);
+          break;
+        }
+      }
+    last_error_ = err;
+    if (opt_.log) *opt_.log << "strategy " << sym << ": " << (err.empty() ? spec : "REFUSED, " + err) << '\n';
+    return err;
   }
 
   // Stop trading: no new orders, cancel everything resting.
@@ -206,6 +237,7 @@ class Runner {
   double peak_position(InstrumentId i) const { return acct_[i].peak; }  // largest |position| reached
   uint64_t fills() const { return fills_; }
   double volume() const { return volume_; }
+  double fees() const { return fees_; }  // paid (negative: rebates received); already in pnl()
   double max_drawdown() const { return max_dd_; }  // of P&L sampled every timer_s
   uint64_t events() const { return events_; }
   bool warm() const { return warm_; }
@@ -223,6 +255,21 @@ class Runner {
   void status(std::ostream& os) const {
     os << std::fixed << std::setprecision(1) << "[t+" << elapsed_s() << "s] pnl " << std::setprecision(2) << pnl()
        << "  risk " << eng_.risk() << "  fills " << fills_ << (eng_.halted() ? "  HALTED" : "") << '\n';
+  }
+
+  void write_ui(std::ostream& os) {
+    SnapshotView v;
+    v.t = elapsed_s();
+    v.pnl = pnl();
+    v.halted = eng_.halted() || gate_.killed();
+    v.error = gate_.killed() ? gate_.kill_reason() : last_error_;
+    for (size_t i = 0; i < acct_.size(); ++i) {
+      v.inst_pnl.push_back(inst_pnl(static_cast<InstrumentId>(i)));
+      v.inst_fills.push_back(acct_[i].fills);
+    }
+    write_snapshot(os, eng_, v, tape_);
+    os << std::endl;
+    tape_.clear();
   }
 
   // One JSON line: what the engine believes it holds and has resting.
@@ -258,7 +305,8 @@ class Runner {
       return;
     }
     const EngineStats& st = eng_.stats();
-    os << (gateway_mode() ? "venue P&L " : "paper P&L ") << std::setprecision(2) << pnl() << "   fills " << fills_
+    os << (gateway_mode() ? "venue P&L " : "paper P&L ") << std::setprecision(2) << pnl() << " (net of fees paid "
+       << fees_ << ")   fills " << fills_
        << " (hedges " << st.hedge_fills << ")   volume " << std::setprecision(0) << volume_ << "   orders "
        << orders_sent() << "   cancels " << cancels_sent() << std::setprecision(1) << " ("
        << orders_sent() / std::max(1e-9, elapsed_s()) << " orders/s)"
@@ -270,6 +318,8 @@ class Runner {
       if (gate_.ioc_self_cross()) os << "   hedges crossing our own quote " << gate_.ioc_self_cross();
       os << '\n';
     }
+    if (!gateway_mode() && paper_.post_only_rejects())
+      os << "post-only quotes rejected for taking liquidity: " << paper_.post_only_rejects() << '\n';
     if (gateway_mode())
       os << "gateway: venue rejects " << venue_rejects_ << "   unknown reports " << gw_.unknown_reports()
          << "   overfills " << gw_.overfills() << "   book updates held (alone at touch) " << alone_at_touch_ << '\n';
@@ -291,7 +341,7 @@ class Runner {
   }
 
  private:
-  struct Account { double pos = 0.0, cash = 0.0, peak = 0.0; uint64_t fills = 0; };
+  struct Account { double pos = 0.0, cash = 0.0, peak = 0.0, fees = 0.0; uint64_t fills = 0; };
 
   static OrderId parse_id(const std::string& s) { return std::strtoull(s.c_str(), nullptr, 10); }
 
@@ -356,8 +406,13 @@ class Runner {
     a.pos += sgn(f.side) * f.qty;
     a.peak = std::max(a.peak, std::fabs(a.pos));
     a.cash -= sgn(f.side) * f.qty * f.px * mult;
+    const double fee = (f.taker ? taker_fee_[f.inst] : maker_fee_[f.inst]) * f.qty * f.px * mult;
+    a.cash -= fee;
+    a.fees += fee;
+    fees_ += fee;
     ++a.fills;
     ++fills_;
+    if (opt_.ui && tape_.size() < 200) tape_.push_back({elapsed_s(), f.inst, f.side, f.px, f.qty, f.hedge});
     volume_ += f.qty * f.px * mult;
     if (opt_.log && opt_.log_fills)
       *opt_.log << "fill " << eng_.instrument(f.inst).symbol << (f.side == Side::Buy ? " BUY " : " SELL ") << f.qty
@@ -376,10 +431,13 @@ class Runner {
   std::vector<Account> acct_;
   std::vector<double> venue_pos_;
   std::vector<TimeNs> mismatch_since_;
-  TimeNs now_ = 0, first_ts_ = -1, next_timer_ = 0, next_status_ = 0, next_state_ = 0;
+  TimeNs now_ = 0, first_ts_ = -1, next_timer_ = 0, next_status_ = 0, next_state_ = 0, next_ui_ = 0;
+  std::vector<TapeFill> tape_;
+  std::string last_error_;
   bool warm_ = false, gw_ready_ = false, loopback_ = false;
   uint64_t events_ = 0, unknown_ = 0, bad_lines_ = 0, fills_ = 0, venue_rejects_ = 0, alone_at_touch_ = 0;
-  double volume_ = 0.0, peak_pnl_ = 0.0, max_dd_ = 0.0;
+  double volume_ = 0.0, peak_pnl_ = 0.0, max_dd_ = 0.0, fees_ = 0.0;
+  std::vector<double> maker_fee_, taker_fee_;
 };
 
 }  // namespace amm::live

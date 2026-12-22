@@ -7,6 +7,7 @@
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "amm/core.hpp"
@@ -15,6 +16,7 @@
 #include "amm/pricing.hpp"
 #include "amm/quoter.hpp"
 #include "amm/signals.hpp"
+#include "amm/strategies.hpp"
 
 namespace amm {
 
@@ -67,8 +69,42 @@ class Engine {
     s.win.init(in.rfq_a0, in.rfq_b0);
     inst_.push_back(std::move(in));
     st_.push_back(s);
+    // The classic settings, until set_strategy() says otherwise.
+    if (cfg_.glft) { strat_.push_back(std::make_unique<strat::GlftStrategy>()); spec_.push_back("glft"); }
+    else {
+      strat_.push_back(std::make_unique<strat::FixedSpread>(cfg_.naive_half_frac, 0.0, false));
+      spec_.push_back("fixed_spread");
+    }
     return inst_.back().id;
   }
+
+  // Choose how an order-book instrument is quoted, e.g. "glft + guard". May be
+  // called at any time, also mid-session: resting quotes are replaced at once.
+  // Returns an error message, empty when fine; on error nothing changes.
+  // RFQ instruments keep the engine's own RFQ pricing.
+  std::string set_strategy(InstrumentId id, const std::string& spec) {
+    std::string err;
+    if (id >= inst_.size()) return "no such instrument";
+    auto s = make_strategy(spec, err);
+    if (!s) return err;
+    set_strategy(id, std::move(s), spec);
+    return "";
+  }
+  void set_strategy(InstrumentId id, std::unique_ptr<Strategy> s, const std::string& name) {
+    strat_[id] = std::move(s);
+    spec_[id] = name;
+    if (deps_.empty()) return;  // not started: start() quotes everything
+    st_[id].dirty = true;
+    flush();
+  }
+  std::string set_strategy_all(const std::string& spec) {
+    std::string err;
+    if (!make_strategy(spec, err)) return err;
+    for (size_t i = 0; i < inst_.size(); ++i) set_strategy(static_cast<InstrumentId>(i), spec);
+    return "";
+  }
+  const std::string& strategy_spec(InstrumentId id) const { return spec_[id]; }
+  bool wants_trades(InstrumentId id) const { return strat_[id]->wants_trades(); }
 
   void start(TimeNs ts) {
     now_ = t0_ = last_timer_ = ts;
@@ -77,12 +113,18 @@ class Engine {
     hedge_inst_.assign(nf, kNoInstrument);
     hedge_block_.assign(nf, 0);
     deps_.assign(nf, {});
+    lead_deps_.assign(nf, {});
+    lead_inst_deps_.assign(inst_.size(), {});
     for (auto& in : inst_) {
       if (in.hedges_factor != kNoFactor) hedge_inst_[in.hedges_factor] = in.id;
       reprice(in.id);
       for (uint8_t j = 0; j < st_[in.id].ex.n; ++j) deps_[st_[in.id].ex.e[j].f].push_back(in.id);
       st_[in.id].fair = st_[in.id].model;
       st_[in.id].dirty = true;
+      if (in.lead_gain != 0.0) {
+        if (in.lead_inst != kNoInstrument) lead_inst_deps_[in.lead_inst].push_back(in.id);
+        else if (in.lead_factor != kNoFactor) lead_deps_[in.lead_factor].push_back(in.id);
+      }
     }
     refresh_liquidity();
     refresh_risk();
@@ -115,7 +157,23 @@ class Engine {
     const double dt = prev_ts > 0 ? std::max(0.0, secs(top.ts - prev_ts)) : 1e9;
     const double w = 1.0 - std::exp(-dt / cfg_.basis_tau_s);
     s.basis += w * (mp - s.model - s.basis);
+    // 3. Lead-lag: followers of a factor this market observes, and this market
+    //    if it follows one.
+    if (in.ref_for_factor != kNoFactor)
+      for (InstrumentId j : lead_deps_[in.ref_for_factor]) update_lead(j);
+    for (InstrumentId j : lead_inst_deps_[id]) update_lead(j);
+    if ((in.lead_factor != kNoFactor || in.lead_inst != kNoInstrument) && in.lead_gain != 0.0) update_lead(id);
+    strat_[id]->on_book(context(id));
     s.dirty = true;
+    flush();
+  }
+
+  // A public trade print. Only strategies that ask for trades use it.
+  void on_trade(InstrumentId id, double px, double qty, Side aggressor, TimeNs ts) {
+    now_ = std::max(now_, ts);
+    if (!strat_[id]->wants_trades() || !st_[id].top.valid()) return;
+    strat_[id]->on_trade(context(id), px, qty, aggressor);
+    st_[id].dirty = true;
     flush();
   }
 
@@ -196,6 +254,7 @@ class Engine {
         }
     }
     refresh_risk();
+    if (!f.hedge) strat_[f.inst]->on_fill(context(f.inst), f);
     for (auto& x : st_) x.dirty = true;  // inventory moved: every skew may change
     hedge();
     flush();
@@ -270,7 +329,7 @@ class Engine {
 
   double fair(InstrumentId id) const {
     const State& s = st_[id];
-    if (cfg_.cross_asset_fair) return s.model + s.basis;
+    if (cfg_.cross_asset_fair) return s.model + s.basis + s.lead_adj;
     if (inst_[id].proto == Protocol::Clob) return s.micro.ready() ? s.micro.fair() : s.model;
     return s.composite == s.composite ? s.composite : s.model;
   }
@@ -301,21 +360,19 @@ class Engine {
     const State& s = st_[id];
     Quote q;
     const double fv = fair(id);
-    if (halted_ || in.proto != Protocol::Clob || !s.top.valid() || !(fv == fv)) return q;
+    if (halted_ || !in.quote || in.proto != Protocol::Clob || !s.top.valid() || !(fv == fv)) return q;
     const double tick = in.tick;
-    if (!cfg_.glft) {
-      q.half = std::max(0.5 * tick, cfg_.naive_half_frac * 0.5 * s.top.spread());
-    } else {
-      const double de = in.quote_size * in.mult;
-      const Glft g = glft(cfg_.gamma, s.inten.A(), s.inten.k(), de);
-      const Risk r = risk_terms(id, g.C);
-      q.half = g.base + 0.5 * de * r.self + in.fee +
-               (cfg_.adapt_tox ? cfg_.tox_coef * s.tox.adverse() : 0.0);
-      q.skew = r.skew;
-      q.skew = std::clamp(q.skew, -cfg_.skew_cap * q.half, cfg_.skew_cap * q.half);
-    }
-    q.bid = floor_to(fv - q.half - q.skew, tick);
-    q.ask = ceil_to(fv + q.half - q.skew, tick);
+    Intent want;
+    strat_[id]->quote(context(id), want);
+    q.half = want.half;
+    q.skew = want.skew;
+    // Everything below holds whatever the strategy returned.
+    const bool bid_ok = std::isfinite(want.bid) && std::isfinite(want.bid_size) && want.bid_size > 0;
+    const bool ask_ok = std::isfinite(want.ask) && std::isfinite(want.ask_size) && want.ask_size > 0;
+    if (!bid_ok) want.bid = std::min(fv, s.top.bid) - tick;  // placeholders: that side stays off
+    if (!ask_ok) want.ask = std::max(fv, s.top.ask) + tick;
+    q.bid = floor_to(want.bid, tick);
+    q.ask = ceil_to(want.ask, tick);
     // Passive only: never lock or cross the market we see.
     if (q.bid >= s.top.ask - 1e-12) q.bid = s.top.ask - tick;
     if (q.ask <= s.top.bid + 1e-12) q.ask = s.top.bid + tick;
@@ -326,8 +383,8 @@ class Engine {
       q.ask = q.bid + floor_to(in.max_spread, tick);
     }
     // Worst case: every cancelled order still in flight fills as well.
-    q.bid_sz = floor_to(std::min(in.quote_size, in.max_pos - s.pos - s.closing_bid), in.lot);
-    q.ask_sz = floor_to(std::min(in.quote_size, in.max_pos + s.pos - s.closing_ask), in.lot);
+    q.bid_sz = floor_to(std::min(in.quote_size * (bid_ok ? want.bid_size : 0.0), in.max_pos - s.pos - s.closing_bid), in.lot);
+    q.ask_sz = floor_to(std::min(in.quote_size * (ask_ok ? want.ask_size : 0.0), in.max_pos + s.pos - s.closing_ask), in.lot);
     q.bid_on = q.bid_sz >= in.lot && q.bid > 0;
     q.ask_on = q.ask_sz >= in.lot;
     if (risk_ > cfg_.risk_limit) {  // only show the side that reduces portfolio variance
@@ -336,6 +393,14 @@ class Engine {
     }
     return q;
   }
+
+  struct Resting { double px = kNaN, qty = 0.0; };  // our live quote, qty 0 when none
+  Resting resting(InstrumentId id, Side side) const {
+    const Live& l = side == Side::Buy ? st_[id].bid : st_[id].ask;
+    return l.id ? Resting{l.px, l.qty} : Resting{};
+  }
+  const TopOfBook& top(InstrumentId id) const { return st_[id].top; }
+  const EngineConfig& config() const { return cfg_; }
 
   void halt() {
     halted_ = true;
@@ -356,6 +421,8 @@ class Engine {
     WinCurve win;
     Exposures ex;
     double model = kNaN, basis = 0.0, composite = kNaN, fair = kNaN;
+    double lead_ema = kNaN, lead_x = kNaN, lead_adj = 0.0;  // lead-lag: average, last value, fair value shift
+    TimeNs lead_ts = 0;
     double sigma = 0.0;  // price st.dev per sqrt(s)
     double m = 0.0;      // cov(price, portfolio value) per s
     double pos = 0.0;
@@ -366,6 +433,36 @@ class Engine {
     Live bid, ask;
     bool dirty = false;
   };
+
+  void update_lead(InstrumentId id) {
+    State& s = st_[id];
+    const Instrument& in = inst_[id];
+    const double lead = in.lead_inst != kNoInstrument
+                            ? (st_[in.lead_inst].top.valid() ? st_[in.lead_inst].top.mid() : kNaN)
+                            : fm_.level(in.lead_factor);
+    if (!s.top.valid() || !(lead > 0)) return;
+    const double m = s.top.mid();
+    const double x = in.lead_momentum ? in.lead_beta * std::log(lead)
+                                       : std::log(m) - in.lead_beta * std::log(lead);
+    if (!(s.lead_ema == s.lead_ema)) { s.lead_ema = s.lead_x = x; s.lead_ts = now_; s.lead_adj = 0.0; return; }
+    // the series is piecewise constant: it held its previous value since the last update
+    const double dt = std::max(0.0, secs(now_ - s.lead_ts));
+    s.lead_ts = now_;
+    s.lead_ema += (1.0 - std::exp(-dt / in.lead_tau_s)) * (s.lead_x - s.lead_ema);
+    s.lead_x = x;
+    // gap: x below its average means the leader has risen and we have not (yet).
+    // momentum: x above its average means the leader has just risen.
+    const double dev = x - s.lead_ema;
+    s.lead_adj = m * (std::exp((in.lead_momentum ? 1.0 : -1.0) * in.lead_gain * dev) - 1.0);
+    s.dirty = true;
+  }
+
+  QuoteCtx context(InstrumentId id) const {
+    const State& s = st_[id];
+    return QuoteCtx{inst_[id], s.top, now_, fair(id), s.sigma, s.pos, s.pos - s.hedge_pos,
+                    s.inten.A(), s.inten.k(), s.tox.adverse(), s.w_self, s.w_skew,
+                    cfg_.gamma, cfg_.tox_coef, cfg_.skew_cap, cfg_.adapt_tox, cfg_.portfolio_skew};
+  }
 
   void reprice(InstrumentId id) {
     State& s = st_[id];
@@ -567,7 +664,11 @@ class Engine {
   std::vector<std::unique_ptr<Pricer>> pricers_;
   std::vector<Instrument> inst_;
   std::vector<State> st_;
+  std::vector<std::unique_ptr<Strategy>> strat_;
+  std::vector<std::string> spec_;
   std::vector<std::vector<InstrumentId>> deps_;
+  std::vector<std::vector<InstrumentId>> lead_deps_;  // per factor: instruments that follow it
+  std::vector<std::vector<InstrumentId>> lead_inst_deps_;  // per instrument: instruments that follow it
   std::vector<InstrumentId> hedge_inst_;
   std::vector<TimeNs> hedge_block_;
   std::vector<double> E_, SE_, WE_, W_;

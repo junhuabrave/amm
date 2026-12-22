@@ -29,11 +29,35 @@ See [docs/DESIGN.md](docs/DESIGN.md) for scope, design and roadmap, and
    follow from `gamma`, online-estimated fill intensity, measured adverse
    selection and factor volatility. No per-desk spread tables.
 
+## Strategies and the app
+
+How to quote is a plug-in, chosen in text and changeable mid-session:
+
+```ini
+[engine]
+strategy = glft + guard                      ; every instrument
+[instrument ETH-USDT-PERP]
+strategy = touch improve=2 + imbalance weight=0.4   ; one of them
+```
+
+Bases: `glft` (default), `avellaneda_stoikov`, `fixed_spread`, `vol_spread`,
+`touch`. Overlays: `imbalance`, `trend`, `flow`, `size_skew`, `guard`, `widen`.
+Limits stay in the engine, outside any strategy's reach. Adding one is a class
+and a registry entry: [docs/STRATEGIES.md](docs/STRATEGIES.md).
+
+```sh
+./build/amm_compare "glft" "touch + guard"    # rank strategies on identical simulated markets
+app/build_wasm.sh                             # rebuild the in-browser simulation (pip install ziglang)
+python3 -m http.server -d app 8000            # the app, simulated market
+python3 app/serve.py --config config/binance_perp.ini \
+  --feed "python3 feeds/binance_ws.py --perp BTCUSDT ETHUSDT"   # the same app on live data, paper only
+```
+
 ## Build and run
 
 ```sh
 cmake -S . -B build && cmake --build build     # or: ./build.sh  (g++ >= 11 only)
-./build/amm_tests                              # 46 tests
+./build/amm_tests                              # 58 tests
 python3 feeds/test_feeds.py                    # adapter tests, offline
 python3 feeds/test_trading.py                  # gateway, drop copy, reconciler, offline
 ./build/amm_sim --seeds 24 --duration 1800 --detail
@@ -56,11 +80,15 @@ python3 feeds/binance.py BTCUSDT ETHUSDT --perp BTCUSDT | ./build/amm_run --conf
 # replay the recorded session (identical result), then calibrate from it
 ./build/amm_run --config config/crypto.ini --replay data/session.csv
 ./build/amm_calibrate data/session.csv
+python3 feeds/leadlag.py data/session.csv BINANCE:BTCUSDT BINANCE-PERP:BTCUSDT   # does one market move first?
 
 # backtest a grid of settings on the same recording: one read of the file, runs in parallel,
 # --split N shows P&L by time slice, --jitter N averages over N perturbed paths per setting
 ./build/amm_sweep --config config/binance_perp.ini --replay data/session.csv \
   --set engine.gamma=0.005,0.05 --set engine.min_quote_life_ms=1000,5000,10000 --jitter 15
+# several sessions (plain or .gz): each setting on each, ranked by the total, with the worst session
+./build/amm_sweep --config config/binance_perp.ini --replay data/mon.csv --replay data/tue.csv.gz \
+  --set engine.min_quote_life_ms=1000,30000 --jitter 4
 
 # no network: try the same pipe on a synthetic stream, or on a simulator journal
 python3 feeds/synthetic.py --seconds 600 | ./build/amm_run --config config/crypto.ini
@@ -75,7 +103,9 @@ python3 feeds/synthetic.py --seconds 600 | ./build/amm_run --config config/crypt
   It uses a small standard-library websocket client (`feeds/ws.py`), reconnects
   on drops and silences, and reports rate and exchange-to-receipt latency on
   stderr. TLS is always verified; Python builds without a CA bundle fall back
-  to the system one (or `--cafile` / `$AMM_CAFILE`).
+  to the system one (or `--cafile` / `$AMM_CAFILE`). `--bybit-perp BTCUSDT ...`
+  adds Bybit USDT perpetuals (`feeds/bybit_ws.py`, as `BYBIT-PERP:...`) to the
+  same stream and clock, for cross-venue lead-lag measurements.
 - Instruments, factors, pricers and engine parameters live in `config/*.ini`.
   The numbers in `config/crypto.ini` are placeholders: record an hour, run
   `amm_calibrate`, and replace them.
@@ -85,7 +115,10 @@ python3 feeds/synthetic.py --seconds 600 | ./build/amm_run --config config/crypt
   captured from the live Binance and Coinbase endpoints, and live Binance
   perpetual sessions have been recorded over both REST and websockets.
 - Paper P&L understates spread capture (flow that never printed is invisible)
-  and shows adverse selection in full. See [DESIGN.md §11](docs/DESIGN.md).
+  and shows adverse selection in full. Maker and taker fees are charged on
+  every fill and quotes are post-only, as live. On the recorded Binance
+  sessions, at-the-touch quoting loses at the base fee tier and is positive on
+  all of them only with a maker rebate. See [DESIGN.md §11](docs/DESIGN.md).
 
 ## Orders to a venue (Binance USD-M futures)
 
@@ -151,8 +184,11 @@ apps/                 amm_sim (comparison), amm_bench (latency), amm_run (paper 
 feeds/                venue adapters (Binance, Coinbase, synthetic), Binance order gateway,
                       drop copy, reconciler, and their tests
 scripts/              live_gateway.sh: the whole live stack (dry | testnet)
+app/                  the app: page, WebAssembly build of the engine, live paper-trading server
 config/               sim.ini (reference universe), crypto.ini (starter live universe),
-                      binance_perp.ini (BTC and ETH perpetuals, calibrated and swept)
+                      binance_perp.ini (BTC and ETH perpetuals, calibrated and swept),
+                      binance_perp_spot.ini (the same, with spot BTC and ETH as reference markets and a spot-momentum lead term, off)
+                      binance_bybit.ini (the same, plus Bybit BTC and ETH perpetuals as reference markets)
 tests/                unit and end-to-end tests
 docs/                 DESIGN.md, RESEARCH.md
 ```

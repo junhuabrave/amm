@@ -146,6 +146,26 @@ fair = model(factor levels) + basis
 - **Factor volatilities** are estimated online (time-weighted EWMA of realised
   variance, bounded to 0.5x-4x of the prior), so spreads and skews widen after
   jumps and relax afterwards without a separate regime switch.
+- **Reference markets** (`quote = false`) are observed like any other: they
+  move their factor and keep a basis, but are never quoted. Several markets
+  can observe one factor (a perpetual and its spot market); the latest to
+  move pulls the factor, and each keeps its own basis.
+- **Lead-lag** (`lead`, `lead_mode`, `lead_beta`, `lead_tau_ms`,
+  `lead_gain`, off by default). Correlation between factors enters risk, not
+  fair value: a move in one factor does not move another's level. A follower
+  market names a leader, either a factor (its level) or another instrument
+  (its mid, e.g. a perpetual following its spot market), and one of two shapes:
+  - `gap`: the engine tracks `x = ln(mid) - beta * ln(leader)` against its
+    average over `tau` and adds `mid * (exp(-gain * (x - avg)) - 1)` to fair
+    value: when the leader has moved and the follower has not, its fair value
+    moves first.
+  - `momentum`: `x = beta * ln(leader)` against its average over `tau`, and
+    `mid * (exp(gain * (x - avg)) - 1)`: the leader's own recent move predicts
+    the follower's next one, whether or not the follower has started to move.
+  The average treats the series as piecewise constant (it held its previous
+  value since the last update), so a jump after a quiet spell counts in full.
+  On Binance the gap shape did not help; the momentum shape from spot carries
+  a small real signal (section 11).
 
 ## 5. Quoting on order books
 
@@ -422,8 +442,8 @@ of each other and of the engine.
 | Paper venue | `live/paper.hpp` | Matches our orders locally against the real book and prints |
 | Runner | `live/runner.hpp`, `apps/amm_run.cpp` | Reads events from a pipe or a file, drives engine and venue, records, reports |
 | Calibration | `live/calibrate.hpp`, `apps/amm_calibrate.cpp` | Volatility, jumps, correlation, spreads and fill curve from a journal |
-| Parameter sweep | `apps/amm_sweep.cpp` | Replays one journal under a grid of config overrides, in parallel; P&L, drawdown, order rate, peak positions, P&L by time slice |
-| Adapters | `feeds/*.py` | Binance spot and perpetuals (REST polling, and websockets in `binance_ws.py` over `ws.py`), Coinbase; standard library only |
+| Parameter sweep | `apps/amm_sweep.cpp` | Replays one or more journals (plain or .gz) under a grid of config overrides, in parallel; P&L, drawdown, order rate, peak positions, P&L by time slice, and a cross-session ranking |
+| Adapters | `feeds/*.py` | Binance spot and perpetuals (REST polling, and websockets in `binance_ws.py` over `ws.py`), Bybit perpetuals (websockets, `bybit_ws.py`, through `binance_ws.py --bybit-perp`), Coinbase; standard library only |
 | Sample data | `apps/amm_record_sim.cpp`, `feeds/synthetic.py` | Journals and a live-style stream with no network |
 
 **Why adapters are separate processes.** A venue adapter only has to print
@@ -483,7 +503,7 @@ from its own fills.
 
 **Backtesting.** Replay is the backtest: a journal recorded live (or from the
 simulator) runs through the same runner and paper venue, and gives the same
-result every time. `amm_sweep` replays one journal under a grid of config
+result every time. `amm_sweep` replays a journal under a grid of config
 overrides (`--set engine.gamma=0.01,0.05,0.2`, `--set instrument:*.max_pos=...`)
 on all cores and tabulates P&L, drawdown, order rate, how close each
 instrument came to its limit, and P&L per time slice (`--split N`). The
@@ -491,6 +511,14 @@ journal is read and parsed once and every run steps through it in lockstep,
 so a 12-setting grid over a 4-hour journal (800 MB, 11M events) takes about
 10 s; separate readers per run thrashed the file cache on an 8 GB machine and
 took 48 minutes.
+
+A setting picked on one session is fitted to it. `--replay` can be given
+several times (`.gz` journals are read through `gzip -dc`): every setting is
+replayed on each session from a fresh engine and paper venue, and a final
+table ranks settings by P&L summed over sessions, with each session's mean
+over the jittered copies, the worst session, and in how many sessions the
+setting beat the median setting. A setting that wins on the total because of
+one session shows up as a poor worst-session figure and few wins.
 
 Paper P&L is strongly path dependent: one different fill changes every later
 quote, position and fill. On the 4-hour journal, changing ETH's k0 from 19.68
@@ -537,10 +565,177 @@ events; a network that intercepted TLS to Binance cut that recording short):
 | 10 min | 4.6 | 58.0 | 18.5 | 0.2 |
 
 Every life from 5 s up is positive on all three; beyond 30 s the sessions
-disagree on the ranking and drawdown grows. `config/binance_perp.ini` uses
-gamma 0.005, a 30 s quote life and `wait_cancel_ack`. The spread between
-sessions is now larger than the spread between paths within a session, so
-more sessions, not finer grids, are what would sharpen the choice.
+disagree on the ranking and drawdown grows. The spread between sessions is
+now larger than the spread between paths within a session, so more
+sessions, not finer grids, are what would sharpen the choice.
+
+**Fees decide it.** Everything above ignored trading fees, and the paper
+venue let a quote that was marketable on arrival take liquidity, which the
+post-only orders the gateway sends cannot do. With both corrected (maker and
+taker fees charged on every fill; quotes post-only in paper as live), mean
+paper P&L at gamma 0.005 and a 30 s quote life, 4 jittered paths each:
+
+| maker fee | quotes | Sun 15 min | Mon 18 min | Sun 4 h | 4 h volume |
+|---|---|---:|---:|---:|---:|
+| 0.02% (Binance base tier) | at the touch | -11.4 | +5.5 | -5.3 | 338k |
+| 0.02% | widened by the fee | -2.5 | -3.4 | +69.4 | 30k |
+| 0.01% | at the touch | -6.6 | +9.5 | +28.5 | 338k |
+| 0 | at the touch | -1.8 | +13.4 | +62.3 | 338k |
+| -0.005% (rebate) | at the touch | +0.6 | +15.4 | +79.2 | 338k |
+
+At the base tier, quoting at the touch loses: the earlier positive results
+were mostly fees not paid and fills a post-only order could not have had.
+Widening quotes by the fee (`fees_in_quotes`, 13 USDT a side on BTC against a
+0.1 spread) makes the engine rarely quote; the 4-hour gain rests on 172
+fills during a few large moves and is not evidence of an edge. At-the-touch
+quoting is positive on all three sessions only with a maker rebate, and
+breaks even near a 0.01% maker fee. So on these markets the strategy's
+viability is a question of fee tier, which no parameter here changes.
+`config/binance_perp.ini` ships the base-tier fees with `fees_in_quotes` on,
+so by default it does not quote where it cannot pay the fee; set your own
+tier's rates (and `fees_in_quotes = false` with a rebate) to quote at the
+touch.
+
+**Cross-asset fair value on real data: a small signal, not enough on its
+own.** The simulator's largest gain over a single-instrument quoter comes
+from fair value that moves before an instrument's own market.
+`feeds/leadlag.py` measures whether that exists between real markets, in
+receipt time (what the engine sees), on a 50 ms grid.
+
+*BTC and ETH perpetuals* (4 h): most of the co-movement is in the same step
+(correlation 0.48 at lag 0, 0.12 one step either way). After a BTC move of at
+least 1 bp, ETH has made 63% of it within the same step and 95% within a
+second; after an ETH move, BTC makes 36% and 71%. As a predictor of the next
+move, the gap between a market and what its partner implies explains under
+0.5% of the variance at every averaging window (0.25 to 5 s) and horizon (0.1
+to 2 s), and for ETH its sign is wrong. Swept as the gap term on three
+sessions it cost up to 59 (4 h) and gained at most 5 (Monday).
+
+*Spot against perpetual* (3.7 h, 2026-11-16 19:31 to 23:15 UTC, both coins):
+the perpetual leads, not spot. Cross-correlation sums to 0.75 (BTC) and 0.83
+(ETH) at perp-first lags against 0.49 and 0.48 at spot-first lags; after a
+perp move of 1 bp spot makes 46% of it in the same step and 94-99% within a
+second. The gap term is useless here too (R² 0.000): most gaps open because
+the perpetual moved, and the perpetual does not come back. Spot's *own recent
+move* is different. Spot's log mid minus its 100 ms average predicts the
+perpetual's next 250 ms move with a coefficient of 0.51-0.69 and R² 2-3%,
+alike for BTC and ETH and in both halves of the session (3.0% then 2.4% for BTC, 3.4% then 1.9% for
+ETH); a regression of the perp's next move on both
+markets' last 50 ms returns puts 0.34 on spot's and 0.10 on its own, nearly
+doubling the R² of the perp's own return alone. That is the `momentum` lead
+shape, `lead = BTC-USDT-SPOT` in `config/binance_perp_spot.ini`.
+
+Swept on the same session (7-run jittered ensembles, mean P&L net of fees,
+gain 0.9, tau 250 ms; 0.02% maker fee / zero fee):
+
+| quote life | no lead | spot momentum |
+| --- | --- | --- |
+| 1 s | -18.6 / -26.9 | -3.1 / -16.4 |
+| 5 s | -12.9 / -31.9 | -6.9 / -29.5 |
+| 30 s | -1.3 / +40.7 | -2.0 / +39.0 (half the fills) |
+
+The signal works as a toxicity filter: whenever quotes move fast enough to use
+a half-second signal, it removes the fills that would have been picked off
+(fills drop by about a half at zero fee) and recovers most of the loss. It
+does not change the ranking: on this data, slow quoting beats fast, and the
+fee tier decides the sign. At 30 s quote life it earns the same on half the
+volume. The config ships with `lead_gain = 0`; on this session 0.9 at 250 ms was
+best with fast quoting, a second session (below) favoured 0.3-0.6, and a
+ten-hour third session reversed both at the quote lives the config uses. Spot as a factor observer (`ref_gain`) is off: with both markets at
+gain 1 the factor snaps to whichever ticked last, and the perpetual ticks
+several hundred times a second, so spot's information is erased within
+milliseconds.
+
+*A second session, and a second venue* (58 min, 2026-11-17 07:39 to 08:37
+UTC; the recording was cut short when TLS to both venues began failing
+verification, as the day before). Bybit's BTC and ETH perpetuals
+(`feeds/bybit_ws.py`) were recorded in the same stream as Binance spot and
+perpetuals. Binance does not lead Bybit: for BTC the cross-correlation mass is
+on the Bybit-first side (0.64 against 0.30), for ETH it is about even. Bybit's
+own recent move predicts Binance's next one about as well as spot does (R²
+2-6% at 500 ms), but the two halves of the hour disagree widely (BTC R² 3% then
+15%), the mark of a few large moves. Spot's momentum signal held with the same
+sign at about half the size of the first session: coefficient 0.26-0.48 at 100
+ms and 250 ms, R² 0.9-1.8%.
+
+The hour was a losing one for every setting (-37 at zero fee and 30 s quote
+life, against +41 the day before). Swept the same way (7-run ensembles, tau
+250 ms, mean P&L; 0.02% maker fee / zero fee; with the fee there are only
+9-64 fills, so read those as indicative):
+
+| quote life | no lead | spot, gain 0.6 | Bybit, gain 0.6 |
+| --- | --- | --- | --- |
+| 1 s | -14.3 / -28.0 | -14.2 / -21.5 | -14.0 / -22.5 |
+| 5 s | -14.8 / -36.1 | -13.2 / -36.2 | -14.2 / -29.4 |
+| 30 s | -12.3 / -37.1 | -3.5 / -33.4 | -11.4 / -34.6 |
+
+Spot momentum improved or matched the no-lead result in most cells on both
+sessions; Bybit as leader was not monotone in the gain and was worse than no
+lead in several cells. A lower gain than the first session suggested (0.3-0.6
+rather than 0.9) fits both. `config/binance_bybit.ini` carries all six
+markets for longer cross-venue recordings. None of this turns a losing fee
+tier into a winning one.
+
+*Across both sessions* (`amm_sweep --replay` twice, 5 copies each, tau 250 ms;
+total of the two sessions' mean P&L, worst session in brackets):
+
+| maker fee, quote life | gain 0 | 0.3 | 0.6 | 0.9 |
+| --- | --- | --- | --- | --- |
+| 0.02%, 30 s | -11.8 (-10.5) | -10.7 (-7.0) | -7.3 (-3.9) | -6.8 (-4.8) |
+| 0.02%, 5 s | -26.5 (-13.8) | -29.7 (-15.8) | -18.4 (-12.0) | -20.7 (-13.4) |
+| 0.02%, 1 s | -29.9 (-18.2) | -24.7 (-13.1) | -24.6 (-14.6) | -16.8 (-14.2) |
+| zero, 30 s | +1.3 (-37.4) | +5.3 (-31.0) | -6.5 (-33.4) | +10.2 (-29.1) |
+| zero, 1 s | -50.4 (-27.5) | -41.4 (-27.5) | -37.0 (-22.2) | -37.2 (-22.8) |
+
+At the 0.02% tier a gain of 0.6-0.9 beats no lead on the total and on the
+worst session at every quote life; the improvement comes mostly from the
+second session (on the first, at 30 s, no lead is narrowly best). At zero
+fee the 30 s row is not monotone in the gain: path noise is as large as the
+effect there. A third session decides whether the config turns it on.
+
+*A third session, ten hours* (2026-11-18 20:29 to 2026-11-19 06:29 UTC,
+Binance spot and perpetuals and Bybit perpetuals, 55M events, no gap longer
+than 20 s on any market). The perpetual-to-perpetual picture is the same as
+on the 17th: the cross-correlation is close to symmetric (BTC 0.65
+Binance-first against 0.61 Bybit-first, ETH 0.62 against 0.48), with
+Binance's moves followed in full by Bybit within 200 ms and Bybit's by
+Binance only to 86-91% within a second. Spot against the perpetual: the
+perpetual leads (0.84 against 0.56), and after a 1 bp perpetual move spot
+makes 44% of it in the same step and 99% within a second, as on the 16th.
+The momentum signal itself held, at the first session's strength and stable
+across the two halves: spot's move (tau 100 ms) predicts the perpetual's next
+250 ms with coefficient 0.48-0.62 and R² 2-3%, and Bybit's predicts Binance's
+equally well this time (0.40-0.51, R² 2-3%, both halves alike). So the signal
+is real; the question below is only whether quoting on it pays.
+
+Swept with the other two (`amm_sweep --replay` three times, 6 copies each,
+tau 250 ms; mean P&L on this session, the three-session total in brackets):
+
+| maker fee, quote life | gain 0 | 0.3 | 0.6 | 0.9 |
+| --- | --- | --- | --- | --- |
+| 0.02%, 30 s | -39.1 (-50.9) | -51.6 (-62.3) | -112.8 (-120.2) | -64.4 (-71.2) |
+| 0.02%, 5 s | -49.2 (-76.2) | -92.5 (-122.2) | -137.4 (-156.4) | -105.8 (-126.4) |
+| 0.02%, 1 s | -156.6 (-187.3) | -122.7 (-146.9) | -144.2 (-169.1) | -142.3 (-159.1) |
+| zero, 30 s | -38.1 (-36.8) | -17.9 (-12.7) | -76.2 (-80.9) | -54.6 (-44.3) |
+| zero, 5 s | -148.5 (-217.2) | -105.5 (-177.6) | -102.0 (-177.0) | -94.3 (-157.6) |
+| zero, 1 s | -177.9 (-231.1) | -173.9 (-213.5) | -134.1 (-172.2) | -118.1 (-157.4) |
+
+At the 0.02% tier and the quote lives the config uses (5-30 s), gains of 0.6
+and 0.9 lose on this session by more than the copy-to-copy spread (no-lead
+copies range from -100 to +7 at 30 s; the gain-0.6 copies all sit at -113),
+gain 0.3 is within the noise, and the loss outweighs what the lead gained on
+the other two: no lead has the best three-session total at 30 s and 5 s. The
+lead helps where fills are many and short-lived (1 s quotes, and zero fee at
+5 s): it cuts fills by up to half and the loss by a fifth to a third on this
+session, so it does avoid adverse fills, but with slow quoting at the fee-paying
+tier the fills it keeps are not enough better to pay for those it gives up.
+**The configs keep `lead_gain = 0`.** The term stays in the engine for fast
+quoting at a zero or rebate tier, where gain 0.6-0.9 beat no lead on all three
+sessions at 1 s.
+
+All three sessions lose at the 0.02% tier under every setting tried; on the
+ten-hour one both perpetuals reached the position limit.
+The open questions are inventory and fee tier, not the lead.
 
 **Verified and not verified.** Tests cover the event format, the config
 files, the paper venue's fill rules, replay determinism (a session recorded

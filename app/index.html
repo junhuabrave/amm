@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Market maker</title>
+<meta name="claude:search" content="A market-making simulator and control desk. A C++ quoting engine compiled to WebAssembly trades twelve simulated instruments in the browser; the viewer switches quoting strategy, tunes parameters, adds overlays, triggers price jumps and compares strategies on identical markets. Deep green P&L band above a white instrument board. Also: trading bot dashboard, Avellaneda-Stoikov demo, strategy backtester.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0c1a17);--ink:light-dark(#10231f,#e8f1ed);--soft:light-dark(#50645e,#9db3ac);--line:light-dark(#d5dedb,#29403a);--fill:light-dark(#eef3f1,#152823);--mkt:light-dark(#c3d0cc,#3b534c);--ours:light-dark(#00705f,#b9e07a);--bad:light-dark(#c23a24,#ff8a76);--deep:#00463c;--lime:#e6f5c8}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip;font-variant-numeric:tabular-nums}
+h1,h2,h3,.big{font-family:"Inter Tight",Inter,system-ui,sans-serif;font-weight:700;line-height:1.1;margin:0}
+h2{font-size:26px}h3{font-size:18px}p{margin:0;max-width:68ch}
+.band{padding:28px max(16px,calc((100vw - 1240px)/2))}
+button,select,input{font:inherit;color:inherit}
+button,select{min-height:44px;border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:0 14px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid var(--ours);outline-offset:2px}
+.soft{color:var(--soft)}.bad{color:var(--bad)}.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.scroll,pre{overflow-x:auto}[hidden]{display:none!important}
+.live .sim{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head><body>
+
+<style>
+#top{background:var(--deep);color:#fff;--line:#3d7a6e;--ours:#e6f5c8;padding-top:20px;padding-bottom:20px}
+#top h1{font-size:20px}#top button,#top select{background:#0a5749;color:#fff}
+#top .head{justify-content:space-between}
+#finding{font-size:clamp(28px,5.4vw,46px);margin:14px 0 4px;max-width:22ch;min-height:2.2em}
+#plot{height:clamp(190px,30vw,300px);position:relative;margin-top:8px}
+#plot svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+#plot text{fill:#cfe3dd;font:13px Inter,system-ui,sans-serif}
+#tip{position:absolute;top:0;background:#fff;color:#10231f;border-radius:6px;padding:4px 8px;font-size:13px;pointer-events:none;white-space:nowrap}
+#figs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:1px solid #3d7a6e;margin:14px 0}
+#figs div{padding:10px 8px 0 0}#figs dt{font-size:14px;color:#cfe3dd}#figs dd{margin:0;font-size:22px}
+@media(max-width:560px){#figs{grid-template-columns:1fr 1fr}}
+#top button#kill{background:#ff6f59;border-color:#ff6f59;color:#2a0a04;font-weight:600}
+</style>
+<header id="top" class="band">
+  <div class="row head"><h1>Market maker</h1><span id="clock">Loading the engine…</span></div>
+  <p id="finding" class="big" aria-live="off"></p>
+  <div id="plot"><svg role="img" aria-label="Profit and loss over time"></svg><div id="tip" hidden></div></div>
+  <dl id="figs"></dl>
+  <div class="row">
+    <button id="play" class="sim">Pause</button>
+    <label class="sim">Speed <select id="speed"><option value="1">1×</option><option value="10" selected>10×</option><option value="60">60×</option></select></label>
+    <label class="sim">Against <select id="bench"></select></label>
+    <button id="again" class="sim">New market</button>
+    <button id="kill">Kill switch</button>
+  </div>
+</header>
+
+<style>
+#ctl{background:var(--fill)}
+#ctl .cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:28px;margin-top:18px}
+@media(max-width:760px){#ctl .cols{grid-template-columns:minmax(0,1fr)}}
+.pick{display:grid;grid-template-columns:22px minmax(0,1fr);gap:0 10px;padding:10px 0;border-top:1px solid var(--line);cursor:pointer}
+.pick input{width:20px;height:20px;margin:2px 0;accent-color:var(--ours)}
+.pick b{font-weight:600}.pick span{grid-column:2;font-size:15px;color:var(--soft)}
+.par{display:grid;grid-template-columns:minmax(0,1fr) 92px;gap:0 12px;align-items:center;padding:4px 0 8px 32px}
+.par label{grid-column:1/-1;font-size:14px}.par input[type=range]{width:100%;height:44px;accent-color:var(--ours)}
+.par input[type=number]{height:44px;border:1px solid var(--line);border-radius:8px;background:var(--bg);padding:0 8px;width:100%}
+#spec{display:block;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:14px;flex:1 1 280px;overflow-wrap:anywhere}
+#note{min-height:1.5em}
+</style>
+<section id="ctl" class="band">
+  <div class="row" style="justify-content:space-between"><h2>Strategy</h2>
+  <label>Applies to <select id="scope"></select></label></div>
+  <div class="cols"><div><h3>Base: sets the two prices</h3><div id="bases"></div></div>
+  <div><h3>Overlays: adjust them, in this order</h3><div id="overs"></div></div></div>
+  <div class="row" style="margin-top:18px"><code id="spec"></code><button id="copy">Copy for config</button></div>
+  <p id="note" class="soft" role="status"></p>
+</section>
+
+<style>
+#board{margin-top:16px}
+.in{display:grid;grid-template-columns:200px minmax(0,1fr) 170px 110px;gap:4px 24px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
+.in .nm b{display:block;font-weight:600}.in .nm span,.in .ps span{font-size:14px;color:var(--soft)}
+.in .pl{text-align:right;font-size:18px;font-weight:600}
+.rq{font-size:15px}.rail{position:relative;height:50px}
+.rail i{position:absolute;display:block}
+.rail .m{top:20px;height:10px;background:var(--mkt);border-radius:3px}
+.rail .f{top:14px;height:22px;width:2px;margin-left:-1px;background:var(--ink)}
+.rail .q{top:12px;height:26px;width:5px;margin-left:-2.5px;background:var(--ours);border-radius:2px}
+.rail em{position:absolute;font-style:normal;font-size:13px;color:var(--soft);white-space:nowrap}
+.rail em.b{right:calc(50% + 6px);top:-4px}.rail em.a{left:calc(50% + 6px);top:-4px}
+.rail u{position:absolute;text-decoration:none;font-size:13px;font-weight:600;color:var(--ours);bottom:-7px;white-space:nowrap}
+.rail u.b{right:calc(50% + 6px)}.rail u.a{left:calc(50% + 6px)}
+.bar{position:relative;height:8px;background:var(--fill);border-radius:4px;margin-top:4px}
+.bar i{position:absolute;top:0;bottom:0;background:var(--ours);border-radius:4px}
+.bar::after{content:"";position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--soft)}
+@media(max-width:860px){.in{grid-template-columns:minmax(0,1fr) auto}.in .nm{order:1}.in .pl{order:2}.rail,.rq{order:3;grid-column:1/-1}.in .ps{order:4;grid-column:1/-1}}
+#key{font-size:15px}
+</style>
+<main class="band"><h2>What it is quoting</h2>
+<p id="key" class="soft" style="margin-top:6px">Grey is the market’s bid to ask, green marks are our resting quotes, the thin line is our fair value. Each rail is centred on the market and scaled to its spread.</p>
+<div id="board"></div></main>
+
+<style>
+#risk .cols{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:36px}
+@media(max-width:760px){#risk .cols{grid-template-columns:minmax(0,1fr)}}
+.fc{display:grid;grid-template-columns:74px minmax(0,1fr) auto;gap:12px;align-items:center;padding:6px 0}
+.fc .bar{height:14px;margin:0;background:var(--bg)}
+.fc button{padding:0 10px;min-width:44px}
+#tape{width:100%;border-collapse:collapse;font-size:14px;margin-top:10px}#tape td{padding:5px 6px 5px 0;border-top:1px solid var(--line)}#tape td:nth-child(n+3){text-align:right}
+</style>
+<section id="risk" class="band" style="background:var(--fill)"><div class="cols">
+  <div><h2>Risk by factor</h2><p class="soft" style="margin:6px 0 10px" id="rknote"></p><div id="facs"></div></div>
+  <div><h2>Latest fills</h2><table id="tape"><tbody></tbody></table></div>
+</div></section>
+
+<style>
+#cmp .r{display:grid;grid-template-columns:210px minmax(0,1fr) 260px;gap:4px 20px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
+#cmp .r b{font-weight:600;overflow-wrap:anywhere}#cmp .tr{height:22px;display:flex;align-items:center;gap:8px}
+#cmp .tr i{display:block;height:22px;background:var(--mkt);border-radius:0 4px 4px 0}#cmp .r.mine .tr i{background:var(--ours)}
+#cmp .r>span{font-size:14px;color:var(--soft)}
+@media(max-width:760px){#cmp .r{grid-template-columns:minmax(0,1fr)}}
+</style>
+<section id="cmp" class="band sim"><h2>Same markets, different strategies</h2>
+<p id="cmpnote" class="soft" style="margin:6px 0 14px"></p>
+<div id="rows"></div>
+<div class="row" style="margin-top:16px"><button id="run">Add my strategy and rerun</button><label>Markets <select id="n"><option>4</option><option selected>8</option><option>16</option></select></label><span id="prog" class="soft" role="status"></span></div></section>
+
+<style>
+#how{background:var(--deep);color:#fff}#how p{color:#d6e7e2}
+#how ol{list-style:none;padding:0;margin:18px 0 28px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:18px}
+#how li{border-top:3px solid #e6f5c8;padding-top:10px;font-size:15px;color:#d6e7e2}#how li b{display:block;color:#fff;font-size:17px;margin-bottom:4px}
+#how li.on{border-color:#ff6f59}
+@media(max-width:860px){#how ol{grid-template-columns:minmax(0,1fr)}}
+#how pre{background:#00352d;border-radius:8px;padding:16px;font-size:14px;line-height:1.5;margin:14px 0 0}
+</style>
+<section id="how" class="band"><h2>Where a new strategy plugs in</h2>
+<ol><li><b>Fair value</b>Each instrument is priced from shared risk factors, so a move in the stock reprices its options at once.</li>
+<li class="on"><b>Strategy</b>The only part you write. It reads fair value, volatility, inventory and fill rates, and returns two prices and two sizes.</li>
+<li><b>Limits</b>The engine rounds to the tick, stays passive, and enforces position, risk and loss limits on any strategy.</li>
+<li><b>Hedging</b>Risk is netted across every instrument, then hedged when a factor leaves its band.</li>
+<li><b>Venue</b>The same engine drives this simulator, recorded sessions, live paper trading and the order gateway.</li></ol>
+<h3>A whole new strategy</h3>
+<p style="margin-top:6px">Add it to strategies.hpp and rebuild. It then works in the config files and backtests, and shows up in the controls above with its own sliders.</p>
+<pre><code>struct MyQuotes final : Strategy {
+  double width;
+  explicit MyQuotes(double w) : width(w) {}
+  void quote(const QuoteCtx&amp; c, Intent&amp; q) const override {
+    const double half = width * c.sigma + c.in.fee;
+    q.around(c.fair, half, 0.1 * half * c.clips_held());
+  }
+};
+
+// and one entry in register_builtins():
+r.add({"my_quotes", false, "Volatility width, light lean",
+  {{"width", 2.0, 0.1, 20, "standard deviations"}},
+  [](const Params&amp; p) { return std::make_unique&lt;MyQuotes&gt;(p["width"]); }});</code></pre>
+</section>
+
+<script src="engine.js"></script>
+<script>{
+const $=i=>document.getElementById(i), esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const LIVE=window.AMM_LIVE, FIRST='glft';
+const n0=x=>Math.round(x).toLocaleString('en-GB'), sg=x=>(x<0?'−':'+')+n0(Math.abs(x));
+const pretty=s=>(s=s.replace(/_/g,' '),{glft:'GLFT optimal','avellaneda stoikov':'Avellaneda–Stoikov'}[s]||s[0].toUpperCase()+s.slice(1));
+const places=t=>{for(let d=0;d<7;d++)if(Math.abs(t*10**d-Math.round(t*10**d))<1e-6)return d;return 6};
+let catalog=[],E,cur=0,ghost=-1,seed=1,t=0,playing=true,busy=false,snap=null,hist=[],tape=[],insts=[],dead=false;
+let specs={'*':{base:FIRST,on:{},v:{}}},scope='*';
+
+// ---- engine bridge ----
+const put=s=>{const b=new TextEncoder().encode(s+'\0').slice(0,4095);new Uint8Array(E.memory.buffer).set(b,E.input())};
+const get=p=>{const u=new Uint8Array(E.memory.buffer);let q=p;while(u[q])q++;return new TextDecoder().decode(u.subarray(p,q))};
+const open=(spec,s)=>{put(spec);return E.open_desk(s)};
+async function boot(){
+  const bin=Uint8Array.from(atob(window.AMM_WASM),c=>c.charCodeAt(0));
+  const wasi=new Proxy({},{get:(_,n)=>()=>{if(n==='proc_exit')throw Error('engine stopped');return n==='fd_write'?0:8}});
+  E=(await WebAssembly.instantiate(bin,{wasi_snapshot_preview1:wasi})).instance.exports;E._initialize();
+  catalog=JSON.parse(get(E.catalog()));
+}
+
+// ---- strategy controls, built from the catalogue ----
+const def=n=>catalog.find(d=>d.name===n);
+const val=(s,d,p)=>s.v[d.name+'.'+p.name]??p.def;
+const text=s=>[def(s.base),...catalog.filter(d=>d.overlay&&s.on[d.name])].map(d=>d.name+d.params.filter(p=>val(s,d,p)!==p.def).map(p=>` ${p.name}=${+val(s,d,p).toPrecision(4)}`).join('')).join(' + ');
+// sliders are finer near zero when the range is wide
+const pw=p=>p.lo>=0&&p.hi>8*Math.max(p.def,p.lo)?3:1;
+const toV=(p,u)=>p.lo+(p.hi-p.lo)*u**pw(p), toU=(p,v)=>((v-p.lo)/(p.hi-p.lo))**(1/pw(p));
+const S=()=>specs[scope]||specs['*'];
+function controls(){
+  const s=S();
+  const params=d=>d.params.map(p=>{const id=d.name+'-'+p.name,v=val(s,d,p);return `<div class="par"><label for="${id}">${esc(p.name.replace(/_/g,' '))}: ${esc(p.help)}</label><input type="range" id="${id}-r" aria-label="${esc(p.name)}" min="0" max="1" step="0.002" value="${toU(p,v)}" data-k="${d.name}.${p.name}"><input type="number" id="${id}" step="any" min="${p.lo}" max="${p.hi}" value="${+v.toPrecision(4)}" data-k="${d.name}.${p.name}"></div>`}).join('');
+  $('bases').innerHTML=catalog.filter(d=>!d.overlay).map(d=>`<label class="pick"><input type="radio" name="base" id="b-${d.name}" value="${d.name}" ${s.base===d.name?'checked':''}><b>${esc(pretty(d.name))}</b><span>${esc(d.help)}</span></label>${s.base===d.name?params(d):''}`).join('');
+  $('overs').innerHTML=catalog.filter(d=>d.overlay).map(d=>`<label class="pick"><input type="checkbox" id="o-${d.name}" value="${d.name}" ${s.on[d.name]?'checked':''}><b>${esc(pretty(d.name))}</b><span>${esc(d.help)}</span></label>${s.on[d.name]?params(d):''}`).join('');
+  $('spec').textContent='strategy = '+text(s);
+}
+function edit(f){
+  if(!specs[scope])specs[scope]=structuredClone(specs['*']);
+  f(specs[scope]);
+  if(scope==='*')specs={'*':specs['*']}; // "all" means all: per-instrument choices go
+  $('spec').textContent='strategy = '+text(S());apply();
+}
+async function apply(){
+  const sp=text(S());let err='';
+  if(LIVE){try{const r=await fetch('/strategy',{method:'POST',headers:{'X-Token':LIVE.token},body:JSON.stringify({sym:scope,spec:sp})});if(!r.ok)err=(await r.json()).error||'refused'}catch{err='the server is not answering'}}
+  else{put(sp);err=get(E.set_strategy(cur,scope==='*'?-1:insts.findIndex(i=>i.sym===scope)))}
+  $('note').className=err?'bad':'soft';
+  $('note').textContent=err?'Not applied: '+err:`Applied to ${scope==='*'?'all instruments':scope}.`+(dead?' Trading is stopped, so nothing is quoted.':'');
+}
+$('ctl').addEventListener('change',e=>{const x=e.target;
+  if(x.id==='scope'){scope=x.value;controls();$('note').textContent=''}
+  else if(x.name==='base'){edit(s=>s.base=x.value);controls();$('b-'+x.value).focus()}
+  else if(x.type==='checkbox'){edit(s=>s.on[x.value]=x.checked);controls();$('o-'+x.value).focus()}
+  else if(x.dataset.k){const [d,p]=x.dataset.k.split('.'),q=def(d).params.find(y=>y.name===p);
+    let v=x.type==='range'?toV(q,+x.value):x.value===''?q.def:+x.value;v=+Math.min(q.hi,Math.max(q.lo,v)).toPrecision(4);
+    edit(s=>s.v[x.dataset.k]=v);$(d+'-'+p).value=v;$(d+'-'+p+'-r').value=toU(q,v)}});
+$('ctl').addEventListener('input',e=>{const x=e.target;if(x.type==='range'){const [d,p]=x.dataset.k.split('.');$(d+'-'+p).value=+toV(def(d).params.find(y=>y.name===p),+x.value).toPrecision(3)}});
+$('copy').onclick=()=>navigator.clipboard.writeText($('spec').textContent).then(()=>{$('note').className='soft';$('note').textContent='Copied. Paste it under [engine], or under one [instrument].'},()=>{$('note').textContent='Copy was blocked: select the line above instead.'});
+
+// ---- board ----
+let R=[];
+function build(){
+  insts=snap.inst;
+  $('board').innerHTML=insts.map(i=>`<div class="in"><div class="nm"><b>${esc(i.sym)}</b><span></span></div>${i.rfq?'<div class="soft rq">Priced on request against competing dealers. The engine’s own RFQ model applies.</div>':'<div class="rail"><i class="m"></i><i class="f"></i><i class="q"></i><i class="q"></i><em class="b"></em><em class="a"></em><u class="b"></u><u class="a"></u></div>'}<div class="ps"><span></span><div class="bar"><i></i></div></div><div class="pl"></div></div>`).join('');
+  R=[...$('board').children].map(d=>({nm:d.querySelector('.nm span'),rl:d.querySelector('.rail'),ps:d.querySelector('.ps span'),pb:d.querySelector('.bar i'),pl:d.querySelector('.pl')}));
+  $('scope').innerHTML='<option value="*">All instruments</option>'+insts.filter(i=>!i.rfq).map(i=>`<option>${esc(i.sym)}</option>`).join('');$('scope').value=scope;
+  $('facs').innerHTML=snap.factors.map((f,k)=>`<div class="fc"><span>${esc(f.name)}</span><div class="bar"><i></i></div><span class="row sim" style="gap:6px"><button data-f="${k}" data-d="-1" aria-label="${esc(f.name)} jumps down">↓</button><button data-f="${k}" data-d="1" aria-label="${esc(f.name)} jumps up">↑</button></span></div>`).join('');
+  $('rknote').textContent=(LIVE?'':'The arrows make a factor jump by three times its usual jump size. ')+`Bars run to the hedging band of ${snap.hedge_band} per √second.`;
+}
+const side=(el,v)=>{v=Math.max(-1,Math.min(1,v||0));el.style.left=(v<0?50+50*v:50)+'%';el.style.width=Math.abs(50*v)+'%'};
+function draw(){
+  if(!snap)return;if(R.length!==snap.inst.length)build();
+  dead=snap.halted;
+  snap.inst.forEach((i,k)=>{const r=R[k],d=places(i.tick);
+    r.nm.textContent=i.cls+(i.strategy!==snap.inst[0].strategy&&!i.rfq||specs[i.sym]?' · '+i.strategy.split(' ')[0].replace(/_/g,' '):'');
+    r.ps.textContent=`Position ${(+i.pos.toFixed(4)).toLocaleString('en-GB')} · ${i.fills.toLocaleString('en-GB')} fills`;
+    side(r.pb,i.pos/(20*i.clip));
+    r.pl.textContent=sg(i.pnl);r.pl.className='pl'+(i.pnl<0?' bad':'');
+    if(!r.rl||i.bid==null||i.ask==null)return;
+    const mid=(i.bid+i.ask)/2,w=Math.max(i.ask-i.bid,2*i.tick)*1.25,x=p=>Math.max(1,Math.min(99,50+50*(p-mid)/w))+'%',c=r.rl.children;
+    c[0].style.left=x(i.bid);c[0].style.right=100-parseFloat(x(i.ask))+'%';c[1].style.left=x(i.fair);
+    [[c[2],i.qb],[c[3],i.qa]].forEach(([e,p])=>{e.hidden=p==null;if(p!=null)e.style.left=x(p)});
+    c[4].textContent=i.bid.toFixed(d);c[5].textContent=i.ask.toFixed(d);
+    c[6].textContent=i.qb==null?'no bid':i.qb.toFixed(d);c[7].textContent=i.qa==null?'no ask':i.qa.toFixed(d)});
+  snap.factors.forEach((f,k)=>side($('facs').children[k].querySelector('.bar i'),f.risk/snap.hedge_band));
+  $('tape').tBodies[0].innerHTML=tape.slice(-9).reverse().map(f=>`<tr><td>${f[2]>0?'Buy':'Sell'}${f[5]?' (hedge)':''}</td><td>${esc(insts[f[1]].sym)}</td><td>${+f[4].toFixed(4)}</td><td>${f[3].toFixed(places(insts[f[1]].tick))}</td></tr>`).join('')||'<tr><td>No fills yet</td></tr>';
+  const h=Math.floor(snap.t/3600),m=Math.floor(snap.t/60)%60,s=Math.floor(snap.t)%60;
+  $('clock').textContent=(LIVE?'Paper trading · ':'Simulated market · ')+(h?h+':':'')+String(m).padStart(2,'0')+':'+String(s).padStart(2,'0');
+  const last=hist[hist.length-1]||[0,0,0],dif=last[1]-last[2],b=$('bench').selectedOptions[0]?.textContent;
+  $('finding').textContent=dead?(LIVE&&snap.error?'Stopped: '+snap.error:'Stopped. No quotes are resting.'):LIVE?`${sg(snap.pnl)} paper P&L`:`${sg(snap.pnl)}, ${n0(Math.abs(dif))} ${dif<0?'behind':'ahead of'} ${b}`;
+  const f=[['Spread earned',sg(snap.spread_pnl)],['Paid to hedge',sg(snap.hedge_pnl)],['Portfolio risk',n0(snap.risk)+' of '+n0(snap.risk_limit)],['Quote fills',n0(snap.fills)]];
+  $('figs').innerHTML=f.map(([a,b])=>`<div><dt>${a}</dt><dd>${b}</dd></div>`).join('');
+  $('kill').disabled=dead;$('kill').textContent=dead?'Stopped':'Kill switch';
+  plot();
+}
+let hov=null;
+function plot(){
+  const g=$('plot').firstElementChild,W=g.clientWidth,H=g.clientHeight;if(hist.length<2||!W)return;
+  const L=54,Rr=W<560?8:130,T=12,B=22,t0=hist[0][0],t1=hist[hist.length-1][0];
+  let lo=0,hi=1;for(const p of hist){lo=Math.min(lo,p[1],p[2]??0);hi=Math.max(hi,p[1],p[2]??0)}
+  const raw=(hi-lo)/4,e=10**Math.floor(Math.log10(raw)),st=[1,2,5,10].map(k=>k*e).find(k=>k>=raw);lo=Math.floor(lo/st)*st;hi=Math.ceil(hi/st)*st;
+  const x=v=>L+(W-L-Rr)*(v-t0)/(t1-t0||1),y=v=>T+(H-T-B)*(hi-v)/(hi-lo);
+  const path=k=>hist.map((p,i)=>(i?'L':'M')+x(p[0]).toFixed(1)+' '+y(p[k]).toFixed(1)).join('');
+  let o='';for(let v=lo;v<=hi+st/2;v+=st)o+=`<path d="M${L} ${y(v)}H${W-Rr}" stroke="${Math.abs(v)<st/2?'#7fb3a6':'#1f6255'}"/><text x="${L-8}" y="${y(v)+4}" text-anchor="end">${Math.abs(v)>=1000||st>=1000?+(v/1000).toFixed(1)+'k':+v.toFixed(st<1?2:0)}</text>`;
+  const mt=v=>v<120?Math.round(v)+' s':Math.round(v/60)+' min';o+=`<text x="${L}" y="${H-4}">${mt(t0)}</text><text x="${W-Rr}" y="${H-4}" text-anchor="end">${mt(t1)}</text>`;
+  const z=hist[hist.length-1];
+  if(!LIVE)o+=`<path d="${path(2)}" fill="none" stroke="#8fbfb3" stroke-width="2" stroke-dasharray="5 4"/>`;
+  o+=`<path d="${path(1)}" fill="none" stroke="#e6f5c8" stroke-width="2.5"/>`;
+  if(!LIVE){let a=y(z[1]),b=y(z[2]);if(Math.abs(a-b)<18){const m=(a+b)/2,u=a<=b?-9:9;a=m+u;b=m-u}const nm=$('bench').selectedOptions[0]?.textContent||'';
+    if(Rr>50)o+=`<text x="${W-Rr+8}" y="${a+4}" style="fill:#e6f5c8;font-weight:600">Yours</text><text x="${W-Rr+8}" y="${b+4}">${esc(nm)}</text>`;
+    else o+=`<text x="${L+8}" y="${T+10}" style="fill:#e6f5c8;font-weight:600">Solid: yours</text><text x="${L+8}" y="${T+28}">Dashed: ${esc(nm)}</text>`}
+  const tip=$('tip');
+  if(hov!=null){const tt=t0+(t1-t0)*(hov-L)/(W-L-Rr);let p=hist[0];for(const q of hist)if(Math.abs(q[0]-tt)<Math.abs(p[0]-tt))p=q;
+    o+=`<path d="M${x(p[0])} ${T}V${H-B}" stroke="#fff" opacity=".6"/><circle cx="${x(p[0])}" cy="${y(p[1])}" r="4" fill="#e6f5c8"/>`;
+    tip.hidden=false;tip.textContent=`${mt(p[0])}: ${sg(p[1])}`+(LIVE?'':` vs ${sg(p[2])}`);tip.style.left=Math.min(Math.max(0,x(p[0])-60),W-tip.offsetWidth)+'px'}else tip.hidden=true;
+  g.innerHTML=o;
+}
+$('plot').addEventListener('pointermove',e=>{hov=e.clientX-$('plot').getBoundingClientRect().left;plot()});
+$('plot').addEventListener('pointerleave',()=>{hov=null;plot()});
+const ro=new ResizeObserver(plot);ro.observe($('plot'));
+
+// ---- simulation clock ----
+const pushHist=p=>{const l=hist[hist.length-1];if(!l||p[0]-l[0]>=(hist.gap||1)){hist.push(p);if(hist.length>900){const g=(hist.gap||1)*2;hist=hist.filter((_,i)=>i%2===0);hist.gap=g}}};
+function take(){snap=JSON.parse(get(E.snapshot(cur)));tape.push(...snap.tape);tape=tape.slice(-60)}
+function step(to){while(t<to){t=Math.min(to,Math.floor(t)+1);E.advance(cur,t);E.advance(ghost,t);pushHist([t,E.pnl(cur),E.pnl(ghost)])}}
+function market(warm){
+  if(ghost>=0){E.close_desk(cur);E.close_desk(ghost)}
+  t=0;hist=[];tape=[];cur=open(text(specs['*']),seed);ghost=open($('bench').value,seed);
+  for(const k in specs)if(k!=='*'){put(text(specs[k]));E.set_strategy(cur,insts.findIndex(i=>i.sym===k))}
+  step(warm);take();draw();
+}
+let was=0;
+function frame(now){
+  requestAnimationFrame(frame);
+  const d=Math.min(.25,(now-was)/1000);if(d<.09)return;was=now;
+  if(!playing||busy)return;
+  step(t+d*+$('speed').value);take();draw();
+}
+if(!LIVE){
+  $('play').onclick=()=>{playing=!playing;$('play').textContent=playing?'Pause':'Resume'};
+  $('again').onclick=()=>{seed=seed%9999+1;market(120)};
+  $('bench').onchange=()=>market(Math.min(t,1800));
+  $('facs').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;for(const h of[cur,ghost])E.shock(h,+b.dataset.f,3*+b.dataset.d)});
+}
+$('kill').onclick=()=>{if(LIVE)fetch('/kill',{method:'POST',headers:{'X-Token':LIVE.token},body:'{}'});else{E.kill(cur);take();draw()}};
+
+// ---- comparison ----
+let res=[{"spec":"glft","pnl":[49462,58697,54187,46452,58036,46389,61183,65005],"dd":[1622,1102,2630,2875,1827,1593,1679,990],"fills":[4391,4736,4572,4529,4423,4531,4628,4712]},{"spec":"avellaneda_stoikov","pnl":[28554,35294,30695,29254,34190,26464,43174,29807],"dd":[879,2042,1274,1471,2898,3836,1524,4807],"fills":[1357,1863,2036,1562,1688,1952,1541,2196]},{"spec":"fixed_spread","pnl":[52853,56411,50752,46110,58343,43368,60363,57173],"dd":[1409,919,2079,1969,1009,2630,1300,1435],"fills":[3113,3136,3162,3109,3049,3146,3185,3145]},{"spec":"vol_spread","pnl":[45513,56422,46567,41608,56381,39570,57438,54841],"dd":[2573,709,3291,2731,1768,3226,2374,1840],"fills":[1828,1801,1899,1607,1571,1611,1751,1854]},{"spec":"touch","pnl":[44248,49249,45264,43076,48421,37331,54010,52538],"dd":[1456,1044,1946,1440,985,2697,1336,1821],"fills":[1420,1448,1542,1498,1360,1440,1523,1500]}];let cmpN=8,own='';
+const avg=a=>a.reduce((x,y)=>x+y,0)/a.length;
+function rows(){
+  const ref=res.find(r=>r.spec==='glft'),L=[...res].filter(r=>r.pnl.length).sort((a,b)=>avg(b.pnl)-avg(a.pnl)),mx=Math.max(1,...L.map(r=>avg(r.pnl)));
+  $('rows').innerHTML=L.map(r=>{const m=Math.min(r.pnl.length,ref.pnl.length),d=r.pnl.slice(0,m).map((v,i)=>v-ref.pnl[i]),a=avg(d),se=m>1?Math.sqrt(d.reduce((s,v)=>s+(v-a)**2,0)/(m-1)/m):0;
+    return `<div class="r ${r.spec===own?'mine':''}"><b>${r.spec===own?'Yours: '+esc(r.spec):esc(pretty(r.spec))}</b><div class="tr"><i style="width:${Math.max(0,78*avg(r.pnl)/mx)}%"></i>${n0(avg(r.pnl))}</div><span>${r===ref?'the reference':sg(a)+' ± '+n0(se)+' against GLFT'} · average worst drop ${n0(avg(r.dd))} · ${n0(avg(r.fills))} fills</span></div>`}).join('');
+  $('cmpnote').textContent=`Mean P&L over ${cmpN} simulated markets of ten minutes each, every strategy facing the same prices and order flow. The simulated world shares the engine’s own assumptions, which flatters GLFT; it finds broken ideas, it does not forecast profit.`;
+}
+$('run').onclick=async()=>{
+  busy=true;$('run').disabled=true;const N=+$('n').value,me=text(specs['*']);
+  const list=[...new Set([me,...catalog.filter(d=>!d.overlay).map(d=>d.name)])];
+  const out=list.map(spec=>({spec,pnl:[],dd:[],fills:[]}));let done=0,mark=performance.now();
+  for(let k=1;k<=N;k++)for(const r of out){const h=open(r.spec,k);
+    for(let s=1;s<=600;s++){E.advance(h,s);if(performance.now()-mark>60){$('prog').textContent=`${Math.round(100*(done+s/600)/(N*out.length))}%`;await new Promise(f=>setTimeout(f));mark=performance.now()}}
+    r.pnl.push(E.pnl(h));r.dd.push(E.max_dd(h));r.fills.push(E.fills(h));E.close_desk(h);done++}
+  res=out;cmpN=N;own=catalog.some(d=>d.name===me)?'':me;
+  rows();$('prog').textContent=own?'':'Your strategy is one of the defaults: change a setting to add your own row.';busy=false;$('run').disabled=false;
+};
+
+// ---- start ----
+(async()=>{
+  try{
+    if(LIVE){
+      document.body.classList.add('live');catalog=LIVE.catalog;controls();$('clock').textContent='Waiting for the first market data…';
+      const es=new EventSource('/stream');let p=false,t9=-1;
+      es.onmessage=e=>{const s=JSON.parse(e.data);if(s.t<=t9)return;t9=s.t;snap=s;tape.push(...s.tape);tape=tape.slice(-60);pushHist([s.t,s.pnl,0]);
+        if(s.error&&!s.halted){$('note').className='bad';$('note').textContent='Not applied: '+s.error}
+        if(!p){p=true;requestAnimationFrame(()=>{p=false;draw()})}};
+      es.addEventListener('end',()=>{es.close();$('clock').textContent='Session ended'});
+      return;
+    }
+    await boot();
+    $('bench').innerHTML=catalog.filter(d=>!d.overlay).map(d=>`<option value="${d.name}">${esc(pretty(d.name))}</option>`).join('');$('bench').value='fixed_spread';
+    const h=window.claude?.hot;
+    const go=d=>{if(d?.specs&&def(d.specs['*']?.base)){specs={'*':d.specs['*']};seed=d.seed||1}controls();market(240);rows();requestAnimationFrame(frame)};
+    h?.snapshot?.(()=>({specs,seed}));h?.ready?h.ready(go):go(h?.data);
+  }catch(e){$('clock').textContent='The engine could not start';$('finding').textContent='This browser could not run the engine: '+e.message}
+})();
+}</script>
+</body></html>

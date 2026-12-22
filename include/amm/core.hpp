@@ -81,6 +81,19 @@ struct Instrument {
   double ref_gain = 1.0;                // Newton damping for that observation
   FactorId hedges_factor = kNoFactor;   // this instrument is the hedge for a factor
   int pricer = -1;
+  bool quote = true;  // false: a reference market, observed (factor, basis) but never quoted
+  // Lead-lag: the leader is a factor level (lead_factor) or another market's
+  // mid (lead_inst, which takes precedence). Two shapes:
+  //   gap       the leader has moved and this market has not yet followed:
+  //             fair moves by lead_gain times the deviation of
+  //             ln(mid) - lead_beta * ln(leader) from its average over lead_tau_s.
+  //   momentum  the leader's own recent move, lead_beta * ln(leader) minus its
+  //             average over lead_tau_s, predicts this market's next move:
+  //             fair moves by lead_gain times it.
+  FactorId lead_factor = kNoFactor;
+  InstrumentId lead_inst = kNoInstrument;
+  bool lead_momentum = false;
+  double lead_beta = 1.0, lead_tau_s = 1.0, lead_gain = 0.0;
 };
 
 struct Fill {
@@ -90,6 +103,7 @@ struct Fill {
   TimeNs ts = 0;
   OrderId oid = 0;
   bool hedge = false;
+  bool taker = false;     // we took liquidity (pays the taker fee)
 };
 
 // Outbound order interface. The engine is written against this only, so the

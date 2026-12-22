@@ -131,20 +131,34 @@ class Sim final : public Venue {
     return inst_[i].cash + inst_[i].pos * u_.insts[i].in.mult * true_px(i);
   }
 
+  // Called for every fill of the engine's orders, as it happens.
+  std::function<void(TimeNs, InstrumentId, Side, double, double, bool)> on_mm_fill;
+  // Move a factor by `delta` at the next step, with the usual aftermath:
+  // latency arbitrage first, then the market makers around us reprice.
+  void shock(FactorId f, double delta) { at(now_, [this, f, delta] { move_factor(f, delta); }); }
+
+  // run() = begin(), advance(duration), finish(); the app steps it instead.
   SimResult run() {
+    begin();
+    advance(ns(cfg_.duration_s));
+    return finish();
+  }
+  void begin() {
     res_.inst_sniped.assign(inst_.size(), 0.0);
     res_.inst_edge.assign(inst_.size(), 0.0);
     if (eng_) eng_->start(0);
     at(0, [this] { grid(0); });
-    const TimeNs end = ns(cfg_.duration_s);
-    while (!q_.empty()) {
+  }
+  void advance(TimeNs end) {
+    while (!q_.empty() && q_.top().t <= end) {
       Ev ev = std::move(const_cast<Ev&>(q_.top()));
       q_.pop();
-      if (ev.t > end) break;
       now_ = ev.t;
       ev.fn();
     }
     now_ = end;
+  }
+  SimResult finish() {
     res_.pnl = mm_pnl();
     for (size_t i = 0; i < inst_.size(); ++i) res_.inst_pnl.push_back(inst_pnl(static_cast<InstrumentId>(i)));
     double m = 0, v = 0, peak = 0;
@@ -243,7 +257,10 @@ class Sim final : public Venue {
   }
 
   void jump(FactorId f) {
-    double lv = truth_.level(f) + u_.factors[f].jump_sd * gauss();
+    move_factor(f, u_.factors[f].jump_sd * gauss());
+  }
+  void move_factor(FactorId f, double delta) {
+    double lv = truth_.level(f) + delta;
     if (lv < 0.2 * u_.factors[f].level) lv = 0.2 * u_.factors[f].level;
     truth_.set_level(f, lv);
     for (InstrumentId i : deps_[f]) {
@@ -305,6 +322,10 @@ class Sim final : public Venue {
   void settle(InstrumentId i, Side taker_side, const std::vector<Exec>& ex, bool sniped) {
     for (const auto& e : ex) {
       if (tap) tap(now_, 'T', i, inst_[i].book.to_px(e.px_ticks), e.qty, sgn(taker_side), 0);
+      if (eng_ && eng_->wants_trades(i)) {
+        const double px = inst_[i].book.to_px(e.px_ticks), qty = e.qty;
+        at(now_ + ns(cfg_.md_lat_s), [=, this] { eng_->on_trade(i, px, qty, taker_side, now_); });
+      }
       if (e.maker_owner == kMM)
         mm_fill(i, opp(taker_side), inst_[i].book.to_px(e.px_ticks), e.qty, e.maker_id, false, sniped);
     }
@@ -321,6 +342,7 @@ class Sim final : public Venue {
     else ++res_.fills;
     if (sniped) { ++res_.sniped_fills; res_.sniped_loss -= edge; res_.inst_sniped[i] -= edge; }
     if (!hedge) res_.inst_edge[i] += edge;
+    if (on_mm_fill) on_mm_fill(now_, i, side, px, qty, hedge);
     Fill f{i, side, px, qty, 0, oid, hedge};
     at(now_ + ns(cfg_.md_lat_s), [this, f]() mutable { f.ts = now_; eng_->on_fill(f); });
   }

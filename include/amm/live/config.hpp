@@ -1,12 +1,15 @@
 // Universe and engine configuration from an INI-style file, so instruments,
 // factors and venues are added without recompiling.
 //
+//   strategy = BASE [k=v ...] [+ OVERLAY [k=v ...]] ...   in [engine] for all instruments,
+//                                 in [instrument] to override it for one (amm/strategy.hpp)
 //   [engine]                      gamma, hedge_band, risk_limit, max_loss, ...
 //   [paper]                       latency_ms
 //   [factor NAME]                 level, vol (per sqrt second)
 //   [corr]                        A B = rho
 //   [instrument SYMBOL]           feed, class, protocol, tick, lot, mult, quote_size, max_pos,
-//                                 max_spread, fee, idio_vol, A0, k0, rfq_a0, rfq_b0,
+//                                 max_spread, fee, maker_fee, taker_fee, max_order_qty, quote, lead, lead_mode, lead_beta,
+//                                 lead_tau_ms, lead_gain, idio_vol, A0, k0, rfq_a0, rfq_b0,
 //                                 ref_for, ref_gain, hedges, pricer
 //   pricer = linear FACTOR [a] [b] [l0]
 //          | option SPOT VOL strike expiry_years call|put [ratio] [smile_slope]
@@ -29,14 +32,19 @@ struct CorrCfg { std::string a, b; double rho = 0.0; };
 struct InstrumentCfg {
   Instrument in;
   std::string feed;                      // symbol as the venue adapter emits it
-  std::string ref_for, hedges;           // factor names
+  std::string ref_for, hedges, lead;     // factor names (lead: a factor or an instrument)
   std::vector<std::string> pricer;       // tokens of the pricer spec
+  std::string strategy;                  // overrides LiveConfig::strategy
   double max_order_qty = 0.0;            // pre-trade cap per order; 0 = max_pos
+  double maker_fee = 0.0, taker_fee = 0.0;  // fraction of notional (0.0002 = 2 bp); negative = rebate
 };
 struct LiveConfig {
   EngineConfig engine;
+  std::string strategy;         // for every instrument; empty = the engine's classic setting
   double paper_latency_s = 0.005;
+  bool paper_post_only = true;  // quotes that would take liquidity on arrival are rejected, as live
   RiskLimits risk;
+  bool fees_in_quotes = true;  // widen each quote by the maker fee (in price terms, at the factor level)
   std::vector<FactorCfg> factors;
   std::vector<CorrCfg> corr;
   std::vector<InstrumentCfg> instruments;
@@ -64,6 +72,11 @@ inline bool to_bool(const std::string& s, const std::string& where) {
   if (s == "true" || s == "1" || s == "yes") return true;
   if (s == "false" || s == "0" || s == "no") return false;
   throw std::runtime_error(where + ": expected true/false, got '" + s + "'");
+}
+inline std::string checked_strategy(const std::string& spec, const std::string& where) {
+  std::string err;
+  if (!make_strategy(spec, err)) throw std::runtime_error(where + ": " + err);
+  return spec;
 }
 }  // namespace detail
 
@@ -122,10 +135,13 @@ inline LiveConfig parse_config(std::istream& is, const std::string& name = "conf
       else if (key == "requote_ticks") e.requote_ticks = static_cast<int>(num());
       else if (key == "min_quote_life_ms") e.min_quote_life_s = num() * 1e-3;
       else if (key == "wait_cancel_ack") e.wait_cancel_ack = to_bool(val, where());
+      else if (key == "fees_in_quotes") cfg.fees_in_quotes = to_bool(val, where());
       else if (key == "secs_per_year") e.secs_per_year = num();
+      else if (key == "strategy") cfg.strategy = checked_strategy(val, where());
       else throw std::runtime_error(where() + ": unknown [engine] key '" + key + "'");
     } else if (kind == "paper") {
       if (key == "latency_ms") cfg.paper_latency_s = num() * 1e-3;
+      else if (key == "post_only") cfg.paper_post_only = to_bool(val, where());
       else throw std::runtime_error(where() + ": unknown [paper] key '" + key + "'");
     } else if (kind == "risk") {
       RiskLimits& r = cfg.risk;
@@ -175,9 +191,22 @@ inline LiveConfig parse_config(std::istream& is, const std::string& name = "conf
       else if (key == "rfq_b0") in.rfq_b0 = num();
       else if (key == "ref_gain") in.ref_gain = num();
       else if (key == "max_order_qty") ic.max_order_qty = num();
+      else if (key == "quote") in.quote = to_bool(val, where());
+      else if (key == "lead") ic.lead = val;
+      else if (key == "lead_mode") {
+        if (val == "gap") in.lead_momentum = false;
+        else if (val == "momentum") in.lead_momentum = true;
+        else throw std::runtime_error(where() + ": lead_mode must be gap or momentum");
+      }
+      else if (key == "lead_beta") in.lead_beta = num();
+      else if (key == "lead_tau_ms") in.lead_tau_s = num() * 1e-3;
+      else if (key == "lead_gain") in.lead_gain = num();
+      else if (key == "maker_fee") ic.maker_fee = num();
+      else if (key == "taker_fee") ic.taker_fee = num();
       else if (key == "ref_for") ic.ref_for = val;
       else if (key == "hedges") ic.hedges = val;
       else if (key == "pricer") ic.pricer = split_ws(val);
+      else if (key == "strategy") ic.strategy = checked_strategy(val, where());
       else throw std::runtime_error(where() + ": unknown [instrument] key '" + key + "'");
     } else {
       throw std::runtime_error(where() + ": key outside any section");
@@ -268,8 +297,16 @@ inline void build_engine(const LiveConfig& cfg, Engine& eng) {
   for (const auto& ic : cfg.instruments) {
     Instrument in = ic.in;
     const std::string ctx = "instrument " + in.symbol;
-    if (!(in.tick > 0 && in.lot > 0 && in.mult > 0 && in.quote_size > 0 && in.max_pos > 0))
-      throw std::runtime_error(ctx + ": tick, lot, mult, quote_size and max_pos must all be > 0");
+    if (cfg.fees_in_quotes && ic.maker_fee > 0.0 && !ic.ref_for.empty()) {
+      // the engine's fee is per unit in price terms; value the rate at the factor level.
+      // A rebate (negative fee) is not used to tighten quotes: it would pull them through the touch.
+      const double level = eng.factors().level(factor(ic.ref_for, ctx));
+      in.fee += ic.maker_fee * level;
+    }
+    if (!(in.tick > 0 && in.lot > 0 && in.mult > 0))
+      throw std::runtime_error(ctx + ": tick, lot and mult must all be > 0");
+    if (in.quote && !(in.quote_size > 0 && in.max_pos > 0))
+      throw std::runtime_error(ctx + ": quote_size and max_pos must be > 0 (or quote = false for a reference market)");
     if (!(in.A0 > 0 && in.k0 > 0)) throw std::runtime_error(ctx + ": A0 and k0 must be > 0");
     const auto& p = ic.pricer;
     auto opt = [&](size_t i, double dflt) { return p.size() > i ? to_num(p[i], ctx + " pricer") : dflt; };
@@ -288,8 +325,22 @@ inline void build_engine(const LiveConfig& cfg, Engine& eng) {
     }
     if (!ic.ref_for.empty()) in.ref_for_factor = factor(ic.ref_for, ctx);
     if (!ic.hedges.empty()) in.hedges_factor = factor(ic.hedges, ctx);
+    if (!ic.lead.empty()) {
+      // an instrument name (ids are assigned in file order) or a factor name
+      size_t li = 0;
+      while (li < cfg.instruments.size() && cfg.instruments[li].in.symbol != ic.lead) ++li;
+      if (li < cfg.instruments.size()) {
+        if (cfg.instruments[li].in.symbol == in.symbol) throw std::runtime_error(ctx + ": cannot lead itself");
+        in.lead_inst = static_cast<InstrumentId>(li);
+      } else {
+        in.lead_factor = factor(ic.lead, ctx);
+      }
+      if (!(in.lead_tau_s > 0)) throw std::runtime_error(ctx + ": lead_tau_ms must be > 0");
+    }
     in.pricer = eng.add_pricer(std::move(pr));
-    eng.add_instrument(in);
+    const InstrumentId id = eng.add_instrument(in);
+    const std::string& spec = ic.strategy.empty() ? cfg.strategy : ic.strategy;
+    if (!spec.empty()) checked_strategy(spec, ctx), eng.set_strategy(id, spec);
   }
 }
 

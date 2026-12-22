@@ -4,6 +4,9 @@
 //   replay:  amm_run --config config/crypto.ini --replay data/session.csv
 //   gateway: amm_run --config ... --orders FIFO [--kill-file PATH] [--state FILE]  (see scripts/live_gateway.sh)
 //
+// --ui FILE writes a JSON snapshot line every --ui-every seconds for app/serve.py;
+// --strategies prints the strategy catalogue as JSON and exits.
+//
 // Without --orders, orders are matched locally (see live/paper.hpp) and nothing
 // is sent to any venue. With --orders, order lines are written to that file
 // (normally a named pipe read by a gateway process such as
@@ -15,7 +18,8 @@
 #include "amm/live/runner.hpp"
 
 int main(int argc, char** argv) {
-  std::string config, replay, record, orders, kill_file, state;
+  std::string config, replay, record, orders, kill_file, state, ui;
+  double ui_every = 0.25;
   double status = 10.0;
   bool fills = false;
   for (int i = 1; i < argc; ++i) {
@@ -27,14 +31,18 @@ int main(int argc, char** argv) {
     else if (arg("--orders")) orders = argv[++i];
     else if (arg("--kill-file")) kill_file = argv[++i];
     else if (arg("--state")) state = argv[++i];
+    else if (arg("--ui")) ui = argv[++i];
+    else if (arg("--ui-every")) ui_every = std::atof(argv[++i]);
+    else if (!std::strcmp(argv[i], "--strategies")) { amm::write_catalog(std::cout); std::cout << '\n'; return 0; }
     else if (!std::strcmp(argv[i], "--fills")) fills = true;
     else config.clear(), i = argc;
   }
   if (config.empty()) {
-    std::cerr << "usage: amm_run --config FILE [--replay FILE] [--record FILE] [--status SECONDS] [--fills]\n"
+    std::cerr << "usage: amm_run --config FILE [--replay FILE] [--record FILE] [--status SECONDS] [--fills] [--ui FILE [--ui-every S]]\n"
                  "               [--orders FILE [--kill-file PATH] [--state FILE]]\n"
                  "       reads normalised events from --replay FILE, or from standard input when omitted;\n"
-                 "       --orders sends orders to a gateway process instead of the in-process paper venue\n";
+                 "       --orders sends orders to a gateway process instead of the in-process paper venue\n"
+                 "       --ui writes snapshots for the app; amm_run --strategies lists the strategies as JSON\n";
     return 2;
   }
   try {
@@ -50,12 +58,19 @@ int main(int argc, char** argv) {
       ord.open(orders, std::ios::app);
       if (!ord) throw std::runtime_error("cannot open orders file: " + orders);
       opt.orders = &ord;
-      opt.kill_file = kill_file;
     }
+    opt.kill_file = kill_file;
     if (!state.empty()) {
       st.open(state, std::ios::app);
       if (!st) throw std::runtime_error("cannot open state file: " + state);
       opt.state = &st;
+    }
+    std::ofstream uis;
+    if (!ui.empty()) {
+      uis.open(ui, std::ios::app);
+      if (!uis) throw std::runtime_error("cannot open ui file: " + ui);
+      opt.ui = &uis;
+      opt.ui_every_s = ui_every;
     }
     opt.status_every_s = status;
     opt.log = &std::cout;
