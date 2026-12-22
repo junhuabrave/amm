@@ -53,6 +53,19 @@ python3 app/serve.py --config config/binance_perp.ini \
   --feed "python3 feeds/binance_ws.py --perp BTCUSDT ETHUSDT"   # the same app on live data, paper only
 ```
 
+## Finding a market, and finding out why one loses
+
+```sh
+python3 feeds/scan_markets.py                 # which perpetuals leave makers anything after fees (20 min)
+python3 feeds/scan_markets.py --config-for XYZUSDT > config/xyz.ini   # starter config for one of them
+./build/amm_attrib --config config/binance_perp_spot.ini --replay data/session.csv.gz --copies 6 \
+  --strategy "glft" --strategy "glft + size_skew max_clips=5"         # split P&L into its causes
+```
+
+On BTC and ETH perpetuals every strategy tried lost money over three sessions,
+before and after fees: the price moves against fills by about 3.5 times the
+spread they earn. See [docs/DESIGN.md](docs/DESIGN.md) section 11.
+
 ## Build and run
 
 ```sh
@@ -60,6 +73,7 @@ cmake -S . -B build && cmake --build build     # or: ./build.sh  (g++ >= 11 only
 ./build/amm_tests                              # 58 tests
 python3 feeds/test_feeds.py                    # adapter tests, offline
 python3 feeds/test_trading.py                  # gateway, drop copy, reconciler, offline
+python3 feeds/test_scan.py                     # market scanner, offline
 ./build/amm_sim --seeds 24 --duration 1800 --detail
 ./build/amm_bench
 ```

@@ -737,6 +737,28 @@ All three sessions lose at the 0.02% tier under every setting tried; on the
 ten-hour one both perpetuals reached the position limit.
 The open questions are inventory and fee tier, not the lead.
 
+**Where the loss comes from** (`amm_attrib`, 2026-12-22; the same three sessions,
+14.7 h, 6 copies each, 30 s quote life; totals in USDT, "against" = move of the
+mid in the 30 s after a fill, "luck" = realised st.dev of the inventory result):
+
+| maker fee, strategy | P&L | spread | against | inventory | fees | luck |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.02%, glft | -50.9 | 12.2 | -15.8 | -32.1 | -15.2 | 90 |
+| 0.02%, glft gamma=0.05 | -3.6 | 11.2 | -17.2 | 16.9 | -14.5 | 62 |
+| 0.02%, glft + size_skew max_clips=5 | -17.1 | 8.0 | -11.3 | -3.7 | -10.2 | 22 |
+| 0.02%, vol_spread mult=2 tau=30 lean=0.5 | -3.7 | 1.5 | -1.9 | -2.4 | -0.9 | 3 |
+| zero, glft | -36.8 | 33.6 | -111.8 | 41.3 | 0 | 111 |
+| zero, glft gamma=0.05 | -16.0 | 33.9 | -107.8 | 57.9 | 0 | 106 |
+| zero, glft + size_skew max_clips=5 | -82.8 | 23.8 | -85.9 | -20.7 | 0 | 22 |
+
+Fills lose before any fee: the move against them is about 3.5 times the spread
+earned. The default's better zero-fee total is a gain on held inventory, well
+inside its luck; limiting inventory removes that and leaves a steady loss of
+about 1 bp of volume. At these sizes `hedge_band` and `risk_limit` never bind
+(the position limit is about 0.5 per sqrt(s) of BTC risk against 15 and 60), so
+the position limit was the only inventory control. The strategies were fixed
+before their results were seen. Paper fills lean pessimistic (above).
+
 **Verified and not verified.** Tests cover the event format, the config
 files, the paper venue's fill rules, replay determinism (a session recorded
 live replays to the identical result), warm-up, calibration against tapes

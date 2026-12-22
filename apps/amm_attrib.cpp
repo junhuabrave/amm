@@ -15,6 +15,8 @@
 //   amm_attrib --config FILE --replay FILE[.gz] [--strategy SPEC]... [--maker-fee F]...
 //              [--copies N] [--horizon S] [--jobs N] [--csv FILE]
 //
+// Without --strategy it uses what the config says.
+//
 // Copies are runs with A0 and k0 perturbed by up to 1%, as in amm_sweep.
 #include <algorithm>
 #include <cstdio>
@@ -66,7 +68,7 @@ int main(int argc, char** argv) {
     else { std::fprintf(stderr, "amm_attrib: unknown argument %s (see the top of apps/amm_attrib.cpp)\n", argv[i]); return 2; }
   }
   if (config.empty() || replay.empty()) { std::fprintf(stderr, "amm_attrib: --config and --replay are needed\n"); return 2; }
-  if (specs.empty()) specs.push_back("glft");
+  if (specs.empty()) specs.push_back("");  // as configured
   try {
     const LiveConfig base = load_config(config);
     if (fees.empty()) fees.push_back(kNaN);  // as configured
@@ -76,11 +78,11 @@ int main(int argc, char** argv) {
       for (size_t b = 0; b < specs.size(); ++b)
         for (int j = 0; j < copies; ++j) {
           LiveConfig c = base;
-          c.strategy = detail::checked_strategy(specs[b], "--strategy");
+          if (!specs[b].empty()) c.strategy = detail::checked_strategy(specs[b], "--strategy");
           std::mt19937_64 rng(static_cast<uint64_t>(j));
           std::uniform_real_distribution<double> u(-0.01, 0.01);
           for (auto& ic : c.instruments) {
-            ic.strategy.clear();
+            if (!specs[b].empty()) ic.strategy.clear();
             if (fees[a] == fees[a]) ic.maker_fee = fees[a];
             if (j > 0) { ic.in.A0 *= 1.0 + u(rng); ic.in.k0 *= 1.0 + u(rng); }
           }
@@ -216,7 +218,7 @@ int main(int argc, char** argv) {
       }
       const double fee = fees[p / specs.size()];
       std::printf("%-8s %-34s %8.1f %7.1f | %8.1f %8.1f %9.1f %7.1f %7.1f | %6.1f %7.1f %6.0f %9.0f ",
-                  fee == fee ? std::to_string(fee).c_str() : "config", specs[p % specs.size()].c_str(), s.pnl,
+                  fee == fee ? std::to_string(fee).c_str() : "config", specs[p % specs.size()].empty() ? "(as configured)" : specs[p % specs.size()].c_str(), s.pnl,
                   std::sqrt(std::max(0.0, sq - s.pnl * s.pnl) * copies / std::max(1, copies - 1)), s.spread, s.adverse, s.inventory, s.hedges, s.fees,
                   s.noise, s.dd, s.fills, s.volume);
       for (size_t i = 0; i < n; ++i) if (base.instruments[i].in.quote) std::printf(" %.0f%%/%.0f%% (%.1f)", 100 * s.mean_abs[i], 100 * s.at_limit[i], s.inst_pnl[i]);
