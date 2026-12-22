@@ -16,6 +16,7 @@
 // displayed book; and writes a state snapshot for the reconciler.
 #pragma once
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <istream>
 #include <map>
@@ -38,6 +39,7 @@ struct RunnerOptions {
   std::ostream* record = nullptr;  // journal of every event received
   std::ostream* log = nullptr;     // status lines and fills
   bool log_fills = false;
+  std::function<void(const Fill&)> on_fill;  // observer of every fill (analysis tools)
   // gateway mode
   std::ostream* orders = nullptr;  // order lines to the gateway; null = paper
   std::string kill_file;           // halt as soon as this file exists
@@ -401,6 +403,7 @@ class Runner {
 
   void on_fill(const Fill& f) {
     gate_.on_fill(f.oid, f.qty);
+    if (opt_.on_fill) opt_.on_fill(f);
     Account& a = acct_[f.inst];
     const double mult = eng_.instrument(f.inst).mult;
     a.pos += sgn(f.side) * f.qty;
