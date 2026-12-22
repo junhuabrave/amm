@@ -591,6 +591,8 @@ fills during a few large moves and is not evidence of an edge. At-the-touch
 quoting is positive on all three sessions only with a maker rebate, and
 breaks even near a 0.01% maker fee. So on these markets the strategy's
 viability is a question of fee tier, which no parameter here changes.
+(Four longer recordings, at the end of this section, are less kind: break-even
+there needs a rebate of about 0.004%.)
 `config/binance_perp.ini` ships the base-tier fees with `fees_in_quotes` on,
 so by default it does not quote where it cannot pay the fee; set your own
 tier's rates (and `fees_in_quotes = false` with a rebate) to quote at the
@@ -735,7 +737,68 @@ sessions at 1 s.
 
 All three sessions lose at the 0.02% tier under every setting tried; on the
 ten-hour one both perpetuals reached the position limit.
-The open questions are inventory and fee tier, not the lead.
+The open questions are inventory and fee tier, not the lead; the next tests
+take them up.
+
+*Strategies, inventory control and fees on four recordings* (run 2026-12-22,
+`amm_sweep` with `config/binance_perp.ini`: 4 h of 2026-11-15, the
+2026-11-16 and 2026-11-17 recordings and the ten hours of 2026-11-18, the
+last three cut to the two Binance perpetuals). Mean paper P&L after fees in
+USDT. The 15 November session was also used to tune the config, so totals are
+given with and without it.
+
+Fourteen strategy settings at the 0.02% maker fee, 6 copies each (selection):
+
+| strategy | 18 Nov | 15 Nov | 16 Nov | 17 Nov | total | without 15 Nov |
+| --- | --- | --- | --- | --- | --- | --- |
+| `glft` (config, gamma 0.005) | -35.0 | +69.5 | -0.6 | -10.0 | +23.9 | -45.6 |
+| `glft gamma=0.05` | -22.2 | +60.1 | +0.6 | -10.4 | +28.1 | -32.0 |
+| `glft gamma=0.2` | +2.0 | +52.3 | +1.3 | -8.9 | +46.7 | -5.6 |
+| `glft + size_skew max_clips=5` | -12.1 | +18.3 | -1.2 | -5.6 | -0.6 | -18.9 |
+| `glft + guard` | -104.7 | +61.6 | -7.9 | -10.1 | -61.1 | -122.6 |
+| `vol_spread mult=2` | -14.6 | +7.3 | +1.4 | -2.4 | -8.3 | -15.7 |
+| `touch` | -65.6 | +59.0 | -7.6 | -16.8 | -30.9 | -89.9 |
+
+Without 15 November all fourteen lose. That session's profit shrinks with the
+position a setting may hold, which points to a price move while holding
+inventory rather than to spread earned. Stronger inventory aversion helps
+steadily on the ten-hour session (-35, -30, -22, +2 for gamma 0.005, 0.02,
+0.05, 0.2), but only to about break-even.
+
+`imbalance`, `flow` and `trend` on top of `glft gamma=0.2` (11 variants, 6
+copies): none beat the plain strategy on more than two of the four sessions.
+`imbalance` and `flow` shift quotes in units of the market's half-spread,
+0.05 USDT on BTC against a quote distance near 14, so within their registered
+range they barely move a quote. With the range widened in a scratch build,
+weights 40 and 100 did worse in total, as did every `trend` setting. A shift
+of at most 0.1 USDT (`flow weight=2`) still moved the ten-hour mean by 18: the
+spread of jittered copies (sd 11 there) understates path noise, and
+differences of that size mean nothing.
+
+Maker fee for `glft gamma=0.2`, 8 copies each:
+
+| maker fee | 18 Nov | 15 Nov | 16 Nov | 17 Nov | total | without 15 Nov |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0.02% | +0.6 | +53.1 | +1.1 | -9.1 | +45.7 | -7.4 |
+| 0.015% | -7.6 | +45.9 | +8.4 | -12.2 | +34.6 | -11.3 |
+| 0.01% | -5.9 | +42.7 | -1.3 | -22.8 | +12.7 | -30.0 |
+| 0.005% | -43.5 | +45.6 | -9.2 | -22.2 | -29.4 | -74.9 |
+| zero | -40.6 | +21.4 | +8.8 | -9.8 | -20.1 | -41.6 |
+| -0.005% | -0.7 | +37.6 | +22.4 | -4.0 | +55.3 | +17.7 |
+
+A lower fee does not help, because the engine then quotes closer and trades
+more (16 times the volume at zero fee, without 15 November) and those fills
+lose before any fee, most likely to adverse selection. Fills are the same at
+zero and at the rebate, so break-even without 15 November can be read off:
+41.6 on 1.19M of volume, a rebate of about 0.0035%. At the config's gamma it
+is about 0.004%, and that gamma loses at every fee from 0.02% to zero.
+
+**Conclusion.** There is no sign of a dependable profit from quoting these two
+perpetuals at any fee tier from 0.02% to zero. The configs are unchanged:
+gamma 0.2 is the best of fourteen on data already looked at, and needs new
+recordings before it replaces 0.005. Limits of this evidence: four recordings
+from one week, and paper fills without queue position. A market with a wider
+spread is a better next candidate than more signals on this one.
 
 **Verified and not verified.** Tests cover the event format, the config
 files, the paper venue's fill rules, replay determinism (a session recorded
