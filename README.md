@@ -118,7 +118,9 @@ python3 feeds/synthetic.py --seconds 600 | ./build/amm_run --config config/crypt
   and shows adverse selection in full. Maker and taker fees are charged on
   every fill and quotes are post-only, as live. On the recorded Binance
   sessions, at-the-touch quoting loses at the base fee tier and is positive on
-  all of them only with a maker rebate. See [DESIGN.md §11](docs/DESIGN.md).
+  all of them only with a maker rebate. On longer recordings no strategy
+  tried made a dependable profit at any fee from 0.02% to zero. See
+  [DESIGN.md §11](docs/DESIGN.md).
 
 ## Orders to a venue (Binance USD-M futures)
 

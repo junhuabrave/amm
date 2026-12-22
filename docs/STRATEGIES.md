@@ -72,6 +72,11 @@ itself and runs them at default, lowest and highest settings.
 shares the engine's assumptions, which favours `glft`: use it to reject ideas,
 and recorded sessions to choose between the survivors.
 
+Results on recorded BTC and ETH perpetuals are in [DESIGN.md §11](DESIGN.md):
+no built-in made a dependable profit. `imbalance` and `flow` are scaled by the
+market's half-spread, so on a one-tick market their allowed weights hardly move
+a quote.
+
 ## Changing strategy mid-session
 
 A change is an event in the same stream as market data,
