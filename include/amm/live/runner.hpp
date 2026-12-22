@@ -28,6 +28,7 @@
 #include "amm/live/gateway.hpp"
 #include "amm/live/paper.hpp"
 #include "amm/live/risk_gate.hpp"
+#include "amm/snapshot.hpp"
 
 namespace amm::live {
 
@@ -40,6 +41,8 @@ struct RunnerOptions {
   // gateway mode
   std::ostream* orders = nullptr;  // order lines to the gateway; null = paper
   std::string kill_file;           // halt as soon as this file exists
+  std::ostream* ui = nullptr;      // market, quote, position and fill snapshots (JSON lines) for the app
+  double ui_every_s = 0.25;
   std::ostream* state = nullptr;   // state snapshots (JSON lines) for the reconciler
   double state_every_s = 1.0;
   double position_tolerance = 1e-9;  // venue vs own position, units
@@ -96,6 +99,7 @@ class Runner {
 
   void on_event(const MdEvent& ev) {
     if (opt_.record) *opt_.record << format_event(ev) << '\n';
+    if (ev.type == 'S') { change_strategy(ev.sym, ev.text); return; }
     const bool report = ev.type == 'A' || ev.type == 'F' || ev.type == 'D' || ev.type == 'G';
     InstrumentId id = kNoInstrument;
     if (!report) {
@@ -131,6 +135,7 @@ class Runner {
       }
       case 'T':
         if (warm_ && !gateway_mode()) paper_.on_trade(id, ev.a, ev.b, ev.c);
+        if (warm_) eng_.on_trade(id, ev.a, ev.b, ev.c > 0 ? Side::Buy : Side::Sell, now_);
         break;
       case 'C':
         if (warm_) eng_.on_composite(id, ev.a, now_);
@@ -175,6 +180,10 @@ class Runner {
         if (std::filesystem::exists(opt_.kill_file, ec)) trip("kill file " + opt_.kill_file);
       }
     }
+    if (opt_.ui && now_ >= next_ui_) {
+      write_ui(*opt_.ui);
+      next_ui_ = now_ + ns(opt_.ui_every_s);
+    }
     if (opt_.state && now_ >= next_state_) {
       write_state(*opt_.state);
       next_state_ = now_ + ns(opt_.state_every_s);
@@ -183,6 +192,25 @@ class Runner {
       status(*opt_.log);
       next_status_ = now_ + ns(opt_.status_every_s);
     }
+  }
+
+  // From an 'S' event. A bad request is reported and changes nothing: it must
+  // never stop a session. `sym` is an instrument, its feed symbol, or "*".
+  std::string change_strategy(const std::string& sym, const std::string& spec) {
+    std::string err = "unknown instrument '" + sym + "'";
+    if (sym == "*") err = eng_.set_strategy_all(spec);
+    else
+      for (size_t i = 0; i < eng_.instruments(); ++i) {
+        const InstrumentId id = static_cast<InstrumentId>(i);
+        const auto f = by_feed_.find(sym);
+        if (eng_.instrument(id).symbol == sym || (f != by_feed_.end() && f->second == id)) {
+          err = eng_.set_strategy(id, spec);
+          break;
+        }
+      }
+    last_error_ = err;
+    if (opt_.log) *opt_.log << "strategy " << sym << ": " << (err.empty() ? spec : "REFUSED, " + err) << '\n';
+    return err;
   }
 
   // Stop trading: no new orders, cancel everything resting.
@@ -227,6 +255,21 @@ class Runner {
   void status(std::ostream& os) const {
     os << std::fixed << std::setprecision(1) << "[t+" << elapsed_s() << "s] pnl " << std::setprecision(2) << pnl()
        << "  risk " << eng_.risk() << "  fills " << fills_ << (eng_.halted() ? "  HALTED" : "") << '\n';
+  }
+
+  void write_ui(std::ostream& os) {
+    SnapshotView v;
+    v.t = elapsed_s();
+    v.pnl = pnl();
+    v.halted = eng_.halted() || gate_.killed();
+    v.error = gate_.killed() ? gate_.kill_reason() : last_error_;
+    for (size_t i = 0; i < acct_.size(); ++i) {
+      v.inst_pnl.push_back(inst_pnl(static_cast<InstrumentId>(i)));
+      v.inst_fills.push_back(acct_[i].fills);
+    }
+    write_snapshot(os, eng_, v, tape_);
+    os << std::endl;
+    tape_.clear();
   }
 
   // One JSON line: what the engine believes it holds and has resting.
@@ -369,6 +412,7 @@ class Runner {
     fees_ += fee;
     ++a.fills;
     ++fills_;
+    if (opt_.ui && tape_.size() < 200) tape_.push_back({elapsed_s(), f.inst, f.side, f.px, f.qty, f.hedge});
     volume_ += f.qty * f.px * mult;
     if (opt_.log && opt_.log_fills)
       *opt_.log << "fill " << eng_.instrument(f.inst).symbol << (f.side == Side::Buy ? " BUY " : " SELL ") << f.qty
@@ -387,7 +431,9 @@ class Runner {
   std::vector<Account> acct_;
   std::vector<double> venue_pos_;
   std::vector<TimeNs> mismatch_since_;
-  TimeNs now_ = 0, first_ts_ = -1, next_timer_ = 0, next_status_ = 0, next_state_ = 0;
+  TimeNs now_ = 0, first_ts_ = -1, next_timer_ = 0, next_status_ = 0, next_state_ = 0, next_ui_ = 0;
+  std::vector<TapeFill> tape_;
+  std::string last_error_;
   bool warm_ = false, gw_ready_ = false, loopback_ = false;
   uint64_t events_ = 0, unknown_ = 0, bad_lines_ = 0, fills_ = 0, venue_rejects_ = 0, alone_at_touch_ = 0;
   double volume_ = 0.0, peak_pnl_ = 0.0, max_dd_ = 0.0, fees_ = 0.0;

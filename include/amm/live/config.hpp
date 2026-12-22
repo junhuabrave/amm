@@ -1,6 +1,8 @@
 // Universe and engine configuration from an INI-style file, so instruments,
 // factors and venues are added without recompiling.
 //
+//   strategy = BASE [k=v ...] [+ OVERLAY [k=v ...]] ...   in [engine] for all instruments,
+//                                 in [instrument] to override it for one (amm/strategy.hpp)
 //   [engine]                      gamma, hedge_band, risk_limit, max_loss, ...
 //   [paper]                       latency_ms
 //   [factor NAME]                 level, vol (per sqrt second)
@@ -32,11 +34,13 @@ struct InstrumentCfg {
   std::string feed;                      // symbol as the venue adapter emits it
   std::string ref_for, hedges, lead;     // factor names (lead: a factor or an instrument)
   std::vector<std::string> pricer;       // tokens of the pricer spec
+  std::string strategy;                  // overrides LiveConfig::strategy
   double max_order_qty = 0.0;            // pre-trade cap per order; 0 = max_pos
   double maker_fee = 0.0, taker_fee = 0.0;  // fraction of notional (0.0002 = 2 bp); negative = rebate
 };
 struct LiveConfig {
   EngineConfig engine;
+  std::string strategy;         // for every instrument; empty = the engine's classic setting
   double paper_latency_s = 0.005;
   bool paper_post_only = true;  // quotes that would take liquidity on arrival are rejected, as live
   RiskLimits risk;
@@ -68,6 +72,11 @@ inline bool to_bool(const std::string& s, const std::string& where) {
   if (s == "true" || s == "1" || s == "yes") return true;
   if (s == "false" || s == "0" || s == "no") return false;
   throw std::runtime_error(where + ": expected true/false, got '" + s + "'");
+}
+inline std::string checked_strategy(const std::string& spec, const std::string& where) {
+  std::string err;
+  if (!make_strategy(spec, err)) throw std::runtime_error(where + ": " + err);
+  return spec;
 }
 }  // namespace detail
 
@@ -128,6 +137,7 @@ inline LiveConfig parse_config(std::istream& is, const std::string& name = "conf
       else if (key == "wait_cancel_ack") e.wait_cancel_ack = to_bool(val, where());
       else if (key == "fees_in_quotes") cfg.fees_in_quotes = to_bool(val, where());
       else if (key == "secs_per_year") e.secs_per_year = num();
+      else if (key == "strategy") cfg.strategy = checked_strategy(val, where());
       else throw std::runtime_error(where() + ": unknown [engine] key '" + key + "'");
     } else if (kind == "paper") {
       if (key == "latency_ms") cfg.paper_latency_s = num() * 1e-3;
@@ -196,6 +206,7 @@ inline LiveConfig parse_config(std::istream& is, const std::string& name = "conf
       else if (key == "ref_for") ic.ref_for = val;
       else if (key == "hedges") ic.hedges = val;
       else if (key == "pricer") ic.pricer = split_ws(val);
+      else if (key == "strategy") ic.strategy = checked_strategy(val, where());
       else throw std::runtime_error(where() + ": unknown [instrument] key '" + key + "'");
     } else {
       throw std::runtime_error(where() + ": key outside any section");
@@ -327,7 +338,9 @@ inline void build_engine(const LiveConfig& cfg, Engine& eng) {
       if (!(in.lead_tau_s > 0)) throw std::runtime_error(ctx + ": lead_tau_ms must be > 0");
     }
     in.pricer = eng.add_pricer(std::move(pr));
-    eng.add_instrument(in);
+    const InstrumentId id = eng.add_instrument(in);
+    const std::string& spec = ic.strategy.empty() ? cfg.strategy : ic.strategy;
+    if (!spec.empty()) checked_strategy(spec, ctx), eng.set_strategy(id, spec);
   }
 }
 
