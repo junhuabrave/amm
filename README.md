@@ -16,6 +16,15 @@ state persistence or regulatory tooling.
 See [docs/DESIGN.md](docs/DESIGN.md) for scope, design and roadmap, and
 [docs/RESEARCH.md](docs/RESEARCH.md) for sources.
 
+## Releases
+
+Every pull request runs `make test scan package staging drill`, and
+`.factory/cli.js` decides from the evidence whether it may merge and be released.
+The answer and its reasons are on the run's summary page. After a merge to `main`
+the approved package is published as a pre-release with signed provenance.
+Settings are in [factory.yaml](factory.yaml); operations are in the
+[runbook](ops/runbook.md).
+
 ## The three ideas
 
 1. **Every instrument is a pricer over shared risk factors.** A tick in the

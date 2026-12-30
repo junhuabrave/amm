@@ -1,0 +1,12 @@
+service: amm
+owner: junhuabrave
+tier: 2
+repo: junhuabrave/amm
+tickets: github
+kind: process          # a trading engine, not a web service
+sre: [junhuabrave]
+slo:
+  # Share of session time in which the engine could quote on fresh books.
+  availability: 99.5
+  good: amm_ready_seconds_total
+  total: amm_session_seconds_total

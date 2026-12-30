@@ -32,7 +32,7 @@ class ConnectionClosed(OSError):
 
 
 def accept_key(key):
-    return base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+    return base64.b64encode(hashlib.sha1((key + GUID).encode(), usedforsecurity=False).digest()).decode()
 
 
 def encode_frame(opcode, payload=b"", mask_key=None, fin=True):
