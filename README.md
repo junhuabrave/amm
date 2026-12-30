@@ -66,7 +66,7 @@ python3 app/serve.py --config config/binance_perp.ini \
 
 ```sh
 cmake -S . -B build && cmake --build build     # or: ./build.sh  (g++ >= 11 only)
-./build/amm_tests                              # 58 tests
+./build/amm_tests                              # 62 tests
 python3 feeds/test_feeds.py                    # adapter tests, offline
 python3 feeds/test_trading.py                  # gateway, drop copy, reconciler, offline
 ./build/amm_sim --seeds 24 --duration 1800 --detail
@@ -130,6 +130,19 @@ python3 feeds/synthetic.py --seconds 600 | ./build/amm_run --config config/crypt
   all of them only with a maker rebate. On longer recordings no strategy
   tried made a dependable profit at any fee from 0.02% to zero. See
   [DESIGN.md §11](docs/DESIGN.md).
+
+## Health metrics
+
+`amm_run --metrics FILE` keeps a Prometheus text file up to date (every 15 s of
+market time; `--metrics-every S` changes it). Point node_exporter's textfile
+collector at its directory. `scripts/live_gateway.sh` writes `data/live/amm.prom`.
+
+- `amm_ready_seconds_total / amm_session_seconds_total` is the service level: the
+  share of the session in which the engine was started, not killed, and had a book
+  no older than 5 s for every instrument. A silent feed counts as not ready.
+- Also: `amm_up`, P&L and drawdown, position and book age per instrument, orders,
+  cancels, fills, unparsable lines, and pre-trade refusals by reason.
+- If the process or the whole feed dies the file stops changing: alert on its age.
 
 ## Orders to a venue (Binance USD-M futures)
 

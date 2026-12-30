@@ -677,6 +677,92 @@ TEST(runner_replays_a_journal_deterministically) {
   CHECK(r2.pnl() == pnl[0] && r2.fills() == fills[0]);
 }
 
+// Two perps on a plain clock: BTC and ETH books at the given second.
+static void perp_books(Runner& r, double t, bool btc = true, bool eth = true) {
+  const auto book = [&](const char* sym, double bid, double ask) {
+    MdEvent e; e.ts = ns(t); e.type = 'B'; e.sym = sym; e.a = bid; e.b = 1.0; e.c = ask; e.d = 1.0;
+    r.on_event(e);
+  };
+  if (btc) book("BINANCE-PERP:BTCUSDT", 65100.0, 65100.1);
+  if (eth) book("BINANCE-PERP:ETHUSDT", 1827.00, 1827.01);
+}
+static std::string temp_path(const char* name) {
+  return (std::filesystem::temp_directory_path() / (std::string("amm_test_") + name)).string();
+}
+
+TEST(metrics_count_ready_time_and_gaps) {
+  RunnerOptions o;
+  o.metrics_file = temp_path("gap.prom");
+  Runner r(load_config(std::string(AMM_SOURCE_DIR) + "/config/binance_perp.ini"), o);
+  perp_books(r, 100, true, false);  // waiting for ETH: session time, not ready time
+  perp_books(r, 102);
+  NEAR(r.session_s(), 2.0, 1e-9);
+  NEAR(r.ready_s(), 0.0, 1e-9);
+  for (int t = 103; t <= 110; ++t) perp_books(r, t);
+  NEAR(r.ready_s(), 8.0, 1e-9);
+  perp_books(r, 140);  // 30 s of silence: ready for the first 5 only
+  NEAR(r.session_s(), 40.0, 1e-9);
+  NEAR(r.ready_s(), 13.0, 1e-9);
+  for (int t = 141; t <= 150; ++t) perp_books(r, t, true, false);  // one feed dies
+  NEAR(r.ready_s(), 18.0, 1e-9);
+  std::filesystem::remove(o.metrics_file);
+}
+
+TEST(metrics_kill_stops_ready_time) {
+  RunnerOptions o;
+  o.metrics_file = temp_path("kill.prom");
+  Runner r(load_config(std::string(AMM_SOURCE_DIR) + "/config/binance_perp.ini"), o);
+  for (int t = 1; t <= 11; ++t) perp_books(r, t);
+  r.trip("test");
+  for (int t = 12; t <= 21; ++t) perp_books(r, t);
+  NEAR(r.ready_s(), 10.0, 1e-9);
+  NEAR(r.session_s(), 20.0, 1e-9);
+  std::ostringstream os;
+  r.write_metrics(os);
+  CHECK(os.str().find("amm_up{service=\"amm\"} 0\n") != std::string::npos);
+  std::filesystem::remove(o.metrics_file);
+}
+
+TEST(metrics_file_is_whole_and_replays_identically) {
+  const LiveConfig cfg = load_config(std::string(AMM_SOURCE_DIR) + "/config/sim.ini");
+  const std::string journal = sim_journal(9, 60);
+  std::string text[2];
+  for (int k = 0; k < 2; ++k) {
+    std::istringstream in(journal);
+    RunnerOptions o;
+    o.metrics_file = temp_path("replay.prom");
+    Runner r(cfg, o);
+    r.run(in);
+    r.write_metrics_file();
+    std::ifstream f(o.metrics_file);
+    text[k].assign(std::istreambuf_iterator<char>(f), {});
+    CHECK(!std::filesystem::exists(o.metrics_file + ".tmp"));
+    std::filesystem::remove(o.metrics_file);
+    std::ostringstream want;
+    r.write_metrics(want);
+    CHECK(text[k] == want.str() && r.fills() > 10);
+  }
+  CHECK(text[0] == text[1]);
+}
+
+TEST(metrics_do_not_change_trading_and_survive_a_bad_path) {
+  const LiveConfig cfg = load_config(std::string(AMM_SOURCE_DIR) + "/config/sim.ini");
+  const std::string journal = sim_journal(9, 60);
+  double pnl[2];
+  std::ostringstream log;
+  for (int k = 0; k < 2; ++k) {
+    std::istringstream in(journal);
+    RunnerOptions o;
+    if (k) { o.metrics_file = "/no/such/directory/amm.prom"; o.metrics_every_s = 1; o.log = &log; }
+    Runner r(cfg, o);
+    r.run(in);
+    pnl[k] = r.pnl();
+  }
+  CHECK(pnl[0] == pnl[1]);
+  const std::string s = log.str();
+  CHECK(s.find("cannot write") != std::string::npos && s.find("cannot write") == s.rfind("cannot write"));
+}
+
 TEST(runner_waits_for_every_market_before_quoting) {
   const LiveConfig cfg = load_config(std::string(AMM_SOURCE_DIR) + "/config/crypto.ini");
   Runner r(cfg, RunnerOptions{});

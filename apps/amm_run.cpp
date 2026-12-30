@@ -5,6 +5,7 @@
 //   gateway: amm_run --config ... --orders FIFO [--kill-file PATH] [--state FILE]  (see scripts/live_gateway.sh)
 //
 // --ui FILE writes a JSON snapshot line every --ui-every seconds for app/serve.py;
+// --metrics FILE keeps a Prometheus text file of health metrics up to date;
 // --strategies prints the strategy catalogue as JSON and exits.
 //
 // Without --orders, orders are matched locally (see live/paper.hpp) and nothing
@@ -18,7 +19,8 @@
 #include "amm/live/runner.hpp"
 
 int main(int argc, char** argv) {
-  std::string config, replay, record, orders, kill_file, state, ui;
+  std::string config, replay, record, orders, kill_file, state, ui, metrics;
+  double metrics_every = 15.0;
   double ui_every = 0.25;
   double status = 10.0;
   bool fills = false;
@@ -32,6 +34,8 @@ int main(int argc, char** argv) {
     else if (arg("--kill-file")) kill_file = argv[++i];
     else if (arg("--state")) state = argv[++i];
     else if (arg("--ui")) ui = argv[++i];
+    else if (arg("--metrics")) metrics = argv[++i];
+    else if (arg("--metrics-every")) metrics_every = std::atof(argv[++i]);
     else if (arg("--ui-every")) ui_every = std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--strategies")) { amm::write_catalog(std::cout); std::cout << '\n'; return 0; }
     else if (!std::strcmp(argv[i], "--fills")) fills = true;
@@ -42,6 +46,7 @@ int main(int argc, char** argv) {
                  "               [--orders FILE [--kill-file PATH] [--state FILE]]\n"
                  "       reads normalised events from --replay FILE, or from standard input when omitted;\n"
                  "       --orders sends orders to a gateway process instead of the in-process paper venue\n"
+                 "       --metrics FILE [--metrics-every S] keeps a Prometheus text file of health metrics\n"
                  "       --ui writes snapshots for the app; amm_run --strategies lists the strategies as JSON\n";
     return 2;
   }
@@ -72,6 +77,8 @@ int main(int argc, char** argv) {
       opt.ui = &uis;
       opt.ui_every_s = ui_every;
     }
+    opt.metrics_file = metrics;
+    opt.metrics_every_s = metrics_every;
     opt.status_every_s = status;
     opt.log = &std::cout;
     opt.log_fills = fills;
@@ -91,6 +98,7 @@ int main(int argc, char** argv) {
       if (!in) throw std::runtime_error("cannot open replay file: " + replay);
       runner.run(in);
     }
+    runner.write_metrics_file();
     runner.summary(std::cout);
     return 0;
   } catch (const std::exception& e) {

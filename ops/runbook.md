@@ -23,6 +23,7 @@ Owner: junhuabrave. Paged through junhuabrave-oncall. Tier 2.
 
 ## Team notes
 
+- Health metrics: `data/live/amm.prom`. Look at `amm_up`, then `amm_book_age_seconds`, then `amm_pretrade_refusals_total`.
 - Stop trading at once: `touch data/live/KILL`. The engine cancels everything it has resting.
 - The kill file outlasts the session. `scripts/live_gateway.sh` clears it at the next start.
 - `feeds/reconcile.py` cancels at the venue itself, so it still works if the engine hangs.
