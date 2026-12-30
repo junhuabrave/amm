@@ -40,7 +40,8 @@ export async function syncRepo(cfg, api, { since = 0, pulls = null } = {}) {
     const size = files.filter(f => !GENERATED.test(f.filename)).reduce((n, f) => n + f.additions + f.deletions, 0);
     const key = F.workKey(cfg, p.title, p.body, p.head.ref);
     put(`pr:${number}`, 'change.updated', at(p.created_at), { ...base, title: p.title, author, agent: byAgent, opener: person, sha: shas[0] || p.head.sha, size, key, migration: (p.labels || []).some(l => l.name === 'schema-change'), rules: files.some(f => OWN_FILES.test(f.filename)), firstCommitAt: Math.min(at(p.created_at), ...commits.map(c => at(c.commit.author.date))) });
-    commits.slice(1).forEach((c, i) => put(`pr:${number}:${c.sha}`, 'change.updated', Math.max(at(p.created_at) + i + 1, at(c.commit.committer.date)), { ...base, sha: c.sha }));
+    let last = at(p.created_at);  // GitHub lists commits in order; clocks on laptops do not always agree
+    for (const c of commits.slice(1)) put(`pr:${number}:${c.sha}`, 'change.updated', last = Math.max(last + 1, at(c.commit.committer.date)), { ...base, author, sha: c.sha });
     for (const r of await all(`/pulls/${number}/reviews`)) if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state))
       put(`review:${r.id}`, 'change.reviewed', at(r.submitted_at), { ...base, by: r.user.login, agent: r.user.type === 'Bot', sha: r.commit_id, approved: r.state === 'APPROVED' });
     if (p.merged_at) put(`merged:${number}`, 'change.merged', at(p.merged_at), { ...base, sha: p.merge_commit_sha, by: p.merged_by?.login });
