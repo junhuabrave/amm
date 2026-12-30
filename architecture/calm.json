@@ -1,0 +1,12 @@
+{
+  "$schema": "https://calm.finos.org/release/1.2/meta/calm.json",
+  "nodes": [
+    {
+      "unique-id": "amm",
+      "node-type": "service",
+      "name": "amm",
+      "description": "Tier 2 service owned by junhuabrave"
+    }
+  ],
+  "relationships": []
+}
