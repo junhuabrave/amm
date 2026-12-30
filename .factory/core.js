@@ -290,18 +290,25 @@
 
   const within = (at, days, now) => at && now - at <= days * DAY;
   const lastOk = list => list.filter(x => x.ok).map(x => x.at).sort((a, b) => b - a)[0] || null;
+  // The newest drill decides: a failure is not hidden by an earlier pass.
+  const drillState = (svc, days, now) => {
+    const d = [...(svc?.drills || [])].sort((a, b) => b.at - a.at)[0];
+    if (!d) return { ok: false, why: 'No rollback drill on record' };
+    if (!d.ok) return { ok: false, why: `The latest rollback drill failed ${ago(d.at, now)}` };
+    return { ok: !!within(d.at, days, now), why: `Last drill passed ${ago(d.at, now)}; limit is ${days} days` };
+  };
   const pct = x => `${Math.round(x * 100)}%`;
   const ago = (at, now) => { const d = Math.floor((now - at) / DAY); return d <= 0 ? 'today' : d === 1 ? 'yesterday' : `${d} days ago`; };
 
   function readiness(svc, now) {
-    const c = svc.config, t = TIERS[c?.tier || 3], drill = lastOk(svc.drills), load = lastOk(svc.loadTests);
+    const c = svc.config, t = TIERS[c?.tier || 3], drill = drillState(svc, t.drillDays, now), load = lastOk(svc.loadTests);
     const list = [
       ['Owner and on-call route', !!c, c ? `${c.owner}, paged through ${c.oncall}` : 'Not registered', 'Add factory.yaml'],
       ['Service level objective', !!c, c ? `${c.kind === 'process' ? `${c.slo.availability}% good, by ${c.slo.good}` : `${c.slo.availability}% available, ${c.slo.latencyTarget}% under ${c.slo.latencyMs} ms`}` : 'None', 'Add factory.yaml'],
       ['Alerts, dashboard and rollout files', !!svc.packAt, svc.packAt ? `Installed ${ago(svc.packAt, now)}` : 'Generated but not merged', 'Merge the starter pull request'],
       ['Telemetry arriving', svc.samples.some(x => x.t > now - DAY), svc.samples.length ? 'Receiving samples' : 'No samples in the last day', 'Check the collector setting in the starter files'],
       ['Runbook reviewed', !!within(svc.runbookAt, 180, now), svc.runbookAt ? `Reviewed ${ago(svc.runbookAt, now)}` : 'Generated, not yet reviewed', 'Read and confirm the runbook'],
-      ['Rollback drill', !!within(drill, t.drillDays, now), drill ? `Last passed ${ago(drill, now)}; required every ${t.drillDays} days` : 'Never run', 'Run a rollback drill'],
+      ['Rollback drill', drill.ok, drill.why, 'Run a rollback drill'],
       ['Load test', !!within(load, t.loadDays, now), load ? `Last passed ${ago(load, now)}` : 'Never run', 'Run the load test job'],
     ].map(([name, ok, why, fix]) => ({ name, ok, why, fix }));
     return { list, score: list.filter(x => x.ok).length / list.length };
@@ -358,8 +365,8 @@
     add('release', 'R2', 'Same build proven in staging', !stage ? 'wait' : stage.state === 'succeeded' && same ? 'pass' : stage.state === 'succeeded' ? 'fail' : ['failed', 'rolled-back'].includes(stage.state) ? 'fail' : 'wait', !stage ? 'Not deployed to staging' : stage.state === 'succeeded' ? (same ? 'Passed in staging' : 'Staging ran a different build') : `Staging is ${stage.state}`, 'Deploy this build to staging');
     const mode = svc ? releaseMode(svc, now) : { mode: 'open', why: 'No reliability data yet' }, feature = POLICY.featureTypes.includes(w?.type || 'task');
     add('release', 'R3', 'Error budget allows this change', mode.mode === 'shut' ? (feature ? 'fail' : 'pass') : mode.mode === 'careful' ? 'warn' : 'pass', mode.mode === 'shut' && !feature ? 'Budget is spent; fixes may still ship' : mode.why, 'Ship reliability work first, or wait for the budget to recover');
-    const drill = svc && lastOk(svc.drills);
-    add('release', 'R4', 'Rollback proven recently', within(drill, t.drillDays, now) ? 'pass' : t === TIERS[3] ? 'warn' : 'fail', drill ? `Last drill passed ${ago(drill, now)}; limit is ${t.drillDays} days` : 'No rollback drill on record', 'Run a rollback drill');
+    const drill = drillState(svc, t.drillDays, now);
+    add('release', 'R4', 'Rollback proven recently', drill.ok ? 'pass' : t === TIERS[3] ? 'warn' : 'fail', drill.why, 'Run a rollback drill');
     add('release', 'R5', 'Alerts, dashboard and runbook in place', svc?.packAt ? 'pass' : t === TIERS[3] ? 'warn' : 'fail', svc?.packAt ? 'Installed from the factory files' : 'The starter pull request is not merged', 'Merge the starter pull request');
     const od = overdueActions(state, c.service, now);
     add('release', 'R6', 'No overdue incident actions', !od.length ? 'pass' : feature && t !== TIERS[3] ? 'fail' : 'warn', od.length ? `${od.length} overdue: ${od[0].title}` : 'None overdue', 'Close the action or agree a new date with SRE');
@@ -437,8 +444,8 @@
       if (fast >= 14.4) say(1, n, `${n} is burning its budget ${Math.round(fast)} times too fast`, 'At this rate a 30-day budget lasts about two days or less', 'Roll back the last change now', 'service');
       if (m.mode === 'shut') say(2, n, `${n} has spent its error budget`, `${(b.sli * 100).toFixed(3)}% good against a ${svc.config.slo.availability}% objective over 28 days`, 'Ship fixes only until the budget recovers', 'service');
       else if (m.mode === 'careful') say(5, n, `${n} is close to its limit`, m.why, 'Keep changes small and slow the canary', 'service');
-      const drill = lastOk(svc.drills);
-      if (svc.config.tier < 3 && !within(drill, t.drillDays, now)) say(3, n, `${n} has not proven it can roll back`, drill ? `Last drill passed ${ago(drill, now)}; tier ${svc.config.tier} needs one every ${t.drillDays} days` : 'There is no drill on record', 'Run a rollback drill', 'drill');
+      const drill = drillState(svc, t.drillDays, now);
+      if (svc.config.tier < 3 && !drill.ok) say(3, n, `${n} has not proven it can roll back`, drill.why, 'Run a rollback drill', 'drill');
       const od = overdueActions(state, n, now);
       if (od.length) say(4, n, `${n} has ${od.length === 1 ? 'an overdue incident action' : `${od.length} overdue incident actions`}`, `${od[0].title}, due ${ago(od[0].due, now)}`, 'Close it before shipping features', 'action:' + od[0].id);
       const d = metrics(state, now, { service: n });
