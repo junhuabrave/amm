@@ -16,6 +16,7 @@
 // displayed book; and writes a state snapshot for the reconciler.
 #pragma once
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <istream>
 #include <map>
@@ -45,6 +46,11 @@ struct RunnerOptions {
   double ui_every_s = 0.25;
   std::ostream* state = nullptr;   // state snapshots (JSON lines) for the reconciler
   double state_every_s = 1.0;
+  // Health metrics in Prometheus text format, replaced as a whole on every
+  // write so that a scraper never reads half a file. Empty = off.
+  std::string metrics_file;
+  double metrics_every_s = 15.0;   // market time
+  double stale_after_s = 5.0;      // a book older than this is not a market to quote on
   double position_tolerance = 1e-9;  // venue vs own position, units
   // A venue position report can arrive before the fill that explains it
   // (Binance sends account and order updates separately), so only a
@@ -112,6 +118,7 @@ class Runner {
     if (first_ts_ < 0) first_ts_ = ev.ts;
     now_ = std::max(now_, ev.ts);
     ++events_;
+    if (!opt_.metrics_file.empty()) count_ready_time();
     gate_.set_time(now_);
     if (warm_ && !gateway_mode()) paper_.on_time(now_);
     switch (ev.type) {
@@ -165,6 +172,10 @@ class Runner {
         if (!warm_) try_start();
         break;
       default: break;
+    }
+    if (!opt_.metrics_file.empty() && now_ >= next_metrics_) {
+      write_metrics_file();
+      next_metrics_ = now_ + ns(opt_.metrics_every_s);
     }
     if (!warm_) return;
     if (eng_.halted() && !gate_.killed()) trip("engine loss limit");
@@ -292,6 +303,62 @@ class Runner {
     os.flush();
   }
 
+  // Share of session time in which the engine could quote: started, not
+  // killed, and every order-book instrument with a book no older than
+  // `stale_after_s`. Counted only when metrics are on.
+  double session_s() const { return secs(session_ns_); }
+  double ready_s() const { return secs(ready_ns_); }
+
+  // Prometheus text format. Values follow market time only, so a replay
+  // writes the same file as the session it was recorded from.
+  void write_metrics(std::ostream& os) const {
+    const auto head = [&](const char* name, const char* type, const char* help) {
+      os << "# HELP " << name << ' ' << help << "\n# TYPE " << name << ' ' << type << '\n';
+    };
+    const auto one = [&](const char* name, const char* type, const char* help, double v) {
+      head(name, type, help);
+      os << name << "{service=\"amm\"} " << v << '\n';
+    };
+    const auto each = [&](const char* name, const char* type, const char* help, auto value) {
+      head(name, type, help);
+      for (size_t i = 0; i < acct_.size(); ++i)
+        os << name << "{service=\"amm\",instrument=\"" << label(eng_.instrument(static_cast<InstrumentId>(i)).symbol)
+           << "\"} " << value(static_cast<InstrumentId>(i)) << '\n';
+    };
+    os << std::setprecision(15);
+    one("amm_session_seconds_total", "counter", "Market time since the first event.", session_s());
+    one("amm_ready_seconds_total", "counter", "Session time in which the engine could quote on fresh books.", ready_s());
+    one("amm_up", "gauge", "1 while started and not killed.", warm_ && !gate_.killed() ? 1 : 0);
+    one("amm_last_event_timestamp_seconds", "gauge", "Venue time of the last event.", secs(now_));
+    one("amm_events_total", "counter", "Market and execution events handled.", static_cast<double>(events_));
+    one("amm_bad_lines_total", "counter", "Input lines that could not be parsed.", static_cast<double>(bad_lines_));
+    one("amm_orders_total", "counter", "Orders sent to the venue or the paper matcher.", static_cast<double>(orders_sent()));
+    one("amm_cancels_total", "counter", "Cancels sent.", static_cast<double>(cancels_sent()));
+    one("amm_fills_total", "counter", "Fills received.", static_cast<double>(fills_));
+    one("amm_pnl", "gauge", "Marked P&L net of fees, account currency.", pnl());
+    one("amm_max_drawdown", "gauge", "Largest fall in P&L from its peak.", max_dd_);
+    each("amm_position", "gauge", "Position in units.", [&](InstrumentId i) { return position(i); });
+    each("amm_book_age_seconds", "gauge", "Age of the last book; -1 before the first.",
+         [&](InstrumentId i) { return tops_[i].valid() ? secs(now_ - tops_[i].ts) : -1.0; });
+    head("amm_pretrade_refusals_total", "counter", "Orders refused by the pre-trade gate, by reason.");
+    for (int r = 1; r < static_cast<int>(Reject::Count); ++r)
+      os << "amm_pretrade_refusals_total{service=\"amm\",reason=\"" << reject_name(static_cast<Reject>(r)) << "\"} "
+         << gate_.rejected(static_cast<Reject>(r)) << '\n';
+  }
+
+  // A disk problem is reported once and never stops a session.
+  void write_metrics_file() {
+    if (opt_.metrics_file.empty()) return;
+    const std::string tmp = opt_.metrics_file + ".tmp";
+    std::ofstream f(tmp, std::ios::trunc);
+    write_metrics(f);
+    f.close();
+    std::error_code ec;
+    if (f) std::filesystem::rename(tmp, opt_.metrics_file, ec);
+    if ((!f || ec) && !metrics_failed_ && opt_.log) *opt_.log << "metrics: cannot write " << opt_.metrics_file << '\n';
+    metrics_failed_ = !f || ec;
+  }
+
   void summary(std::ostream& os) const {
     os << "\nsession: " << std::fixed << std::setprecision(1) << elapsed_s() << " s of market data, " << events_
        << " events (" << unknown_ << " for unknown symbols, " << bad_lines_ << " unparsable lines)\n";
@@ -342,6 +409,30 @@ class Runner {
 
  private:
   struct Account { double pos = 0.0, cash = 0.0, peak = 0.0, fees = 0.0; uint64_t fills = 0; };
+
+  // Adds the time since the previous event, judged by the state it was spent
+  // in: call before the new event changes anything. A silent feed therefore
+  // counts as ready only until its books go stale.
+  void count_ready_time() {
+    if (counted_to_ < 0) counted_to_ = now_;
+    session_ns_ += now_ - counted_to_;
+    if (warm_ && !gate_.killed()) {
+      TimeNs until = now_;
+      for (size_t i = 0; i < tops_.size(); ++i)
+        if (eng_.instrument(static_cast<InstrumentId>(i)).proto == Protocol::Clob)
+          until = std::min(until, tops_[i].ts + ns(opt_.stale_after_s));
+      ready_ns_ += std::max<TimeNs>(0, until - counted_to_);
+    }
+    counted_to_ = now_;
+  }
+  static std::string label(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+      if (c == '\\' || c == '"') out += '\\';
+      if (c == '\n') out += "\\n"; else out += c;
+    }
+    return out;
+  }
 
   static OrderId parse_id(const std::string& s) { return std::strtoull(s.c_str(), nullptr, 10); }
 
@@ -431,10 +522,11 @@ class Runner {
   std::vector<Account> acct_;
   std::vector<double> venue_pos_;
   std::vector<TimeNs> mismatch_since_;
-  TimeNs now_ = 0, first_ts_ = -1, next_timer_ = 0, next_status_ = 0, next_state_ = 0, next_ui_ = 0;
+  TimeNs now_ = 0, first_ts_ = -1, next_timer_ = 0, next_status_ = 0, next_state_ = 0, next_ui_ = 0, next_metrics_ = 0;
+  TimeNs counted_to_ = -1, session_ns_ = 0, ready_ns_ = 0;
   std::vector<TapeFill> tape_;
   std::string last_error_;
-  bool warm_ = false, gw_ready_ = false, loopback_ = false;
+  bool warm_ = false, gw_ready_ = false, loopback_ = false, metrics_failed_ = false;
   uint64_t events_ = 0, unknown_ = 0, bad_lines_ = 0, fills_ = 0, venue_rejects_ = 0, alone_at_touch_ = 0;
   double volume_ = 0.0, peak_pnl_ = 0.0, max_dd_ = 0.0, fees_ = 0.0;
   std::vector<double> maker_fee_, taker_fee_;

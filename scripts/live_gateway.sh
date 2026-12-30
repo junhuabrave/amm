@@ -58,4 +58,4 @@ echo "mode $MODE; logs, state and journals in $OUT; touch $KILL to stop trading"
 python3 feeds/binance_ws.py --perp $SYMBOLS --stats 60 $MD_ARGS $FEED_ARGS 2>>"$OUT/feed.log" \
   | python3 feeds/binance_gateway.py --orders "$ORDERS" --perp $SYMBOLS $GW_ARGS 2>>"$OUT/gateway.log" \
   | ./build/amm_run --config "$CONFIG" --orders "$ORDERS" --kill-file "$KILL" --state "$STATE" \
-      --record "$EVENTS" --status 30
+      --metrics "$OUT/amm.prom" --record "$EVENTS" --status 30
